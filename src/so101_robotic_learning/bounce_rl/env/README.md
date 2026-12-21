@@ -1,0 +1,30 @@
+# MuJoCo environment
+
+`BounceEnv` provides the Gymnasium environment. `bounce_events.py` detects bounces and failures at every physics substep.
+`BounceConfig` configures bounce criteria and distance limits.
+
+- `bounce_env.py`: observations, actions, simulation and rendering
+- `bounce_events.py`: contacts, bounce validation and juggling metrics
+- `gravity_curriculum.py`: gravity curriculum configuration and progression
+
+## Episode termination
+
+PPO and SAC end an episode when the ball falls below 0.1 m, the collision paddle
+contacts the ground, or the ball centre moves strictly more than 2 m from the
+`paddle_face` site (3D Euclidean distance). All checks run at every physics substep.
+The default objective applies `FailurePenalty` with weight 5 to each failure, once per terminal step.
+Reaching the episode step limit remains a truncation without a failure penalty.
+
+Both notebooks expose `BounceConfig(max_ball_paddle_distance=2.0)`. Ground planes
+attached to the world are detected automatically, including unnamed planes.
+For another ground geometry, set `ground_geom="geom_name"` in `BounceConfig`.
+
+`info["termination_reason"]` distinguishes `ball_fell`, `paddle_ground_contact`
+and `ball_too_far`. Episode reports retain these causes. TensorBoard logs
+`eval/paddle_ground_contact_rate` and `eval/ball_too_far_rate` separately from
+`eval/fall_rate`. Vector environments reset automatically after termination.
+Direct users of `BounceEnv` must call `reset()` after `terminated=True`.
+
+See [rewards/](../rewards/README.md) for the objective and [rl/](../rl/README.md#gravity-curriculum) for the curriculum.
+
+[Back to Bounce RL](../README.md)

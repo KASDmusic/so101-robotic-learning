@@ -1,6 +1,6 @@
 """Execute the MPC or replay a recorded command sequence as a GIF."""
 import argparse
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime
 import json
 from pathlib import Path
@@ -28,7 +28,8 @@ SO101_NOMINAL = {
 def configure_run(parser):
     parser.add_argument("--state-source", choices=("mujoco", "oracle-camera", "vision"), default="mujoco",
                         help="Exact state, camera-matched exact-ball control, or RGB-only estimated ball state.")
-    parser.add_argument("--vision-filter", choices=("raw", "kalman", "trajectory"), default="raw")
+    parser.add_argument("--vision-filter", choices=("raw", "kalman", "trajectory", "hybrid"), default="raw")
+    parser.add_argument("--hybrid-config", type=Path, help="Optional HybridConfig JSON settings, stereo only.")
     parser.add_argument("--vision-history-window", type=int, default=6)
     parser.add_argument("--vision-reset-threshold", type=float, default=.008,
                         help="Ballistic prediction residual that resets history, in meters.")
@@ -80,6 +81,8 @@ def run(args, parser):
         parser.error("Vision image dimensions must be positive.")
     if len(args.vision_cameras) not in (1, 2) or len(set(args.vision_cameras)) != len(args.vision_cameras):
         parser.error("Choose one or two distinct vision cameras.")
+    if args.vision_filter == "hybrid" and len(args.vision_cameras) != 2:
+        parser.error("Hybrid estimation currently requires two cameras")
     if args.ball_position is not None and not np.isfinite(args.ball_position).all():
         parser.error("--ball-position must be finite.")
     if args.planning_lead is not None and (not np.isfinite(args.planning_lead) or args.planning_lead <= 0):
@@ -127,10 +130,14 @@ def run(args, parser):
         config_values.setdefault("elites", max(2, min(8, config_values["population"] // 4)))
         config_values.setdefault("knots", min(4, config_values["horizon"]))
         config = MPCConfig(**config_values, seed=args.seed, nominal_targets=nominal)
+        if config.uses_covariance and (args.vision_filter != "hybrid" or args.state_source != "vision"):
+            parser.error("Covariance impact cost requires --state-source vision --vision-filter hybrid")
         ball_joint = env.model.body_jntadr[env.bounce_tracker.ball_body]
         ball_dof = int(env.model.jnt_dofadr[ball_joint])
         perception_records = []
         last_estimate = None
+        paddle_kinematics = None
+        hybrid_settings = None
         initial_vision_seconds = 0.
         if args.state_source != "mujoco":
             from so101_robotic_learning.bounce_rl.perception.monocular import (
@@ -144,19 +151,32 @@ def run(args, parser):
                                             reset_threshold=args.vision_reset_threshold)
             else:
                 from so101_robotic_learning.bounce_rl.perception.stereo import StereoBallSensor
+                if args.vision_filter == "hybrid":
+                    from so101_robotic_learning.bounce_rl.perception.hybrid import HybridConfig, PaddleKinematics
+                    hybrid_settings = {} if args.hybrid_config is None else json.loads(args.hybrid_config.read_text(encoding="utf-8"))
+                    hybrid_settings = asdict(HybridConfig(**hybrid_settings))
+                    paddle_kinematics = PaddleKinematics(env.model, ball_joint, env.bounce_tracker.config.paddle_site)
                 sensor = StereoBallSensor(env.model, env.data, camera_names=args.vision_cameras,
                                           width=args.vision_width, height=args.vision_height,
                                           method=args.vision_filter, history_window=args.vision_history_window,
-                                          reset_threshold=args.vision_reset_threshold)
+                                          reset_threshold=args.vision_reset_threshold, hybrid_config=hybrid_settings)
             bridge = EstimatedBallState(env.model, ball_joint)
-            last_estimate = sensor.capture(env.data)
+            last_estimate = (sensor.capture(env.data) if paddle_kinematics is None else
+                             sensor.capture(env.data, paddle=paddle_kinematics.update(env.data)))
             initial_vision_seconds = time.perf_counter() - vision_started
 
         def planner_state():
             nonlocal last_estimate
             if sensor is None:
                 return env.data
-            last_estimate = sensor.capture(env.data)
+            kinematics_started = time.perf_counter()
+            paddle = None if paddle_kinematics is None else paddle_kinematics.update(env.data)
+            kinematics_seconds = time.perf_counter() - kinematics_started if paddle is not None else 0.
+            last_estimate = sensor.capture(env.data) if paddle is None else sensor.capture(env.data, paddle=paddle)
+            if paddle is not None:
+                last_estimate = replace(last_estimate, diagnostics=dict(last_estimate.diagnostics,
+                                       kinematics_seconds=kinematics_seconds,
+                                       paddle={name: getattr(paddle, name).tolist() for name in vars(paddle)}))
             if args.state_source == "vision":
                 # The only ball inputs here come from RGB estimation.
                 position, velocity = last_estimate.position, last_estimate.velocity
@@ -177,7 +197,11 @@ def run(args, parser):
             controller = AsyncMPC(env.model, env.frame_skip, config, env.bounce_tracker.config, **async_values)
             print("Preparing the first MPC buffer (simulation paused)...", flush=True)
             bootstrap_started = time.perf_counter()
-            controller.reset(planner_state())
+            initial_data = planner_state()
+            if config.uses_covariance:
+                controller.reset(initial_data, covariance=last_estimate.covariance)
+            else:
+                controller.reset(initial_data)
             bootstrap_seconds = time.perf_counter() - bootstrap_started
             print("Buffer ready. Physics and planning now run concurrently.", flush=True)
         records, frames = [], []
@@ -204,6 +228,11 @@ def run(args, parser):
                 perception_records.append(dict(
                     time_s=last_estimate.time_s, measured=last_estimate.measured,
                     age_s=last_estimate.age_s,
+                    estimation_seconds=last_estimate.estimation_seconds if step else 0.,
+                    state_covariance=None if last_estimate.covariance is None else last_estimate.covariance.tolist(),
+                    measurement_position_m=None if last_estimate.measurement_position is None else last_estimate.measurement_position.tolist(),
+                    measurement_covariance=None if last_estimate.measurement_covariance is None else last_estimate.measurement_covariance.tolist(),
+                    hybrid_diagnostics=last_estimate.diagnostics,
                     trajectory_diagnostics={key: last_estimate.detection[key]
                         for key in ("history_samples", "trajectory_reset", "resets")
                         if last_estimate.detection is not None and key in last_estimate.detection},
@@ -213,7 +242,8 @@ def run(args, parser):
                     position_error_m=float(np.linalg.norm(last_estimate.position - true_position)),
                     velocity_error_m_s=float(np.linalg.norm(last_estimate.velocity - true_velocity)),
                     capture_seconds=last_estimate.capture_seconds if step else 0.))
-            action, plan = controller.action(planning_data)
+            action, plan = (controller.action(planning_data, covariance=last_estimate.covariance)
+                            if config.uses_covariance else controller.action(planning_data))
             _, reward, terminated, truncated, info = env.step(action)
             record = {"step": step, "sim_time_s": float(env.data.time), "reward": float(reward), **plan}
             ball_joint = env.model.body_jntadr[env.bounce_tracker.ball_body]
@@ -247,6 +277,7 @@ def run(args, parser):
                   "state_source": args.state_source, "vision_filter": args.vision_filter,
                   "vision_history_window": args.vision_history_window,
                   "vision_reset_threshold_m": args.vision_reset_threshold,
+                  "hybrid_config": hybrid_settings,
                   "vision_resolution": [args.vision_width, args.vision_height] if sensor else None,
                   "vision_cameras": args.vision_cameras if sensor else None,
                   "vision_setup_seconds": initial_vision_seconds, "stop_reason": stop_reason,

@@ -40,8 +40,15 @@ class MPCConfig:
     rendezvous_weight: float = 0.  # Explicit ballistic interception, opt-in.
     rendezvous_normal_weight: float = 10.
     rendezvous_velocity_weight: float = 1.
+    impact_risk: interception.ImpactRiskConfig | dict | None = None
 
     def __post_init__(self):
+        if isinstance(self.impact_risk, dict):
+            object.__setattr__(self, "impact_risk", interception.ImpactRiskConfig(**self.impact_risk))
+        if self.impact_risk is not None and not isinstance(self.impact_risk, interception.ImpactRiskConfig):
+            raise TypeError("impact_risk must be ImpactRiskConfig, a mapping or None")
+        if self.uses_covariance and self.robust is not None:
+            raise ValueError("Use either covariance impact risk or robust scenario search")
         for key in ("rendezvous_weight", "rendezvous_normal_weight", "rendezvous_velocity_weight"):
             if not np.isfinite(getattr(self, key)) or getattr(self, key) < 0:
                 raise ValueError(f"{key} must be finite and nonnegative")
@@ -69,6 +76,10 @@ class MPCConfig:
             values = np.asarray(self.nominal_targets, dtype=float)
             if values.ndim != 1 or not np.isfinite(values).all():
                 raise ValueError("nominal_targets must be a finite vector.")
+
+    @property
+    def uses_covariance(self):
+        return self.impact_risk is not None and self.impact_risk.weight > 0
 
     @property
     def rollouts_per_iteration(self):
@@ -192,6 +203,12 @@ class ShootingMPC:
             np.where(upward, np.sum((peak_xy - cfg.target_xy) ** 2, axis=2), 0), axis=1) / count
         costs -= 3 * np.mean(upward, axis=1)
         costs += .02 * np.mean(np.diff(controls, axis=1) ** 2, axis=(1, 2))
+        if cfg.uses_covariance:
+            penalty, self._risk_diagnostics = interception.impact_risk_cost(
+                paddle, normal, self.initial_paddle, self.initial_normal,
+                self.initial_ball_position, self.initial_ball_velocity, self.posterior_covariance,
+                self.model.opt.gravity, self.dt, self.radius, cfg.impact_risk)
+            costs += penalty
         if cfg.rendezvous_weight and getattr(self, "rendezvous", None) is not None:
             costs += interception.cost(paddle, normal, self.initial_paddle, self.initial_normal,
                                        self.dt, self.rendezvous, cfg)
@@ -226,12 +243,20 @@ class ShootingMPC:
                                    initial_warmstart=data.qacc_warmstart[None] if warmstarts is None else warmstarts,
                                    state=states, sensordata=sensors)[0]
 
-    def plan(self, data, initial_guess=None, uncertainty=None):
+    def plan(self, data, initial_guess=None, uncertainty=None, covariance=None):
         """Return the full motor-target sequence, without changing live data."""
         if self.closed:
             raise RuntimeError("MPC is closed.")
         cfg = self.config
         start = perf_counter()
+        self._risk_diagnostics = {}
+        self.posterior_covariance = interception.state_covariance(covariance) if cfg.uses_covariance else None
+        if cfg.rendezvous_weight or cfg.uses_covariance:
+            self.initial_paddle = data.site_xpos[self.site].copy()
+            self.initial_normal = data.site_xmat[self.site].reshape(3, 3)[:, 2].copy()
+        if cfg.uses_covariance:
+            self.initial_ball_position = data.qpos[self.ball_qpos:self.ball_qpos + 3].copy()
+            self.initial_ball_velocity = data.qvel[self.ball_dof:self.ball_dof + 3].copy()
         self.rendezvous = None
         if cfg.rendezvous_weight:
             # data is already forecast to the asynchronous handoff by the worker.
@@ -239,8 +264,6 @@ class ShootingMPC:
                 data.qpos[self.ball_qpos:self.ball_qpos + 3],
                 data.qvel[self.ball_dof:self.ball_dof + 3], self.model.opt.gravity,
                 cfg.paddle_height, self.radius, cfg.target_height, cfg.target_xy)
-            self.initial_paddle = data.site_xpos[self.site].copy()
-            self.initial_normal = data.site_xmat[self.site].reshape(3, 3)[:, 2].copy()
         if cfg.robust is not None and uncertainty is None:
             uncertainty = self.robust_search.prepare(data, cfg.robust)
         initial = np.zeros(mujoco.mj_stateSize(self.model, mujoco.mjtState.mjSTATE_FULLPHYSICS))
@@ -287,6 +310,8 @@ class ShootingMPC:
                 best_cost = winning_cost
                 best = commands[winner].copy()
                 selected_diagnostics = diagnostics
+                if cfg.uses_covariance:
+                    selected_diagnostics = {key: float(values[winner]) for key, values in self._risk_diagnostics.items()}
             mean = np.mean(commands[elites][:, knots], axis=0)
             std = np.maximum(np.std(commands[elites][:, knots], axis=0), cfg.min_std)
             nominal_candidates_run += cfg.population
@@ -298,15 +323,16 @@ class ShootingMPC:
             "predicted_cost": best_cost, "candidates": candidates_run,
             "horizon_seconds": cfg.horizon * self.dt,
             "nominal_candidates": nominal_candidates_run, "scenario_candidates": scenario_candidates_run,
-            "cost_mode": "nominal" if cfg.robust is None else "scenario_robust",
+            "cost_mode": "covariance_impact" if cfg.uses_covariance else ("nominal" if cfg.robust is None else "scenario_robust"),
+            "covariance_used": cfg.uses_covariance,
             "rendezvous_time_s": None if self.rendezvous is None else self.rendezvous["time"],
             "uncertainty_preparation_seconds": 0. if uncertainty is None else uncertainty["seconds"],
             **selected_diagnostics,
         }
 
-    def action(self, data):
+    def action(self, data, covariance=None):
         """Synchronous compatibility: execute one command, then replan."""
-        controls, info = self.plan(data)
+        controls, info = self.plan(data, covariance=covariance)
         self.mean = np.concatenate([controls[1:], controls[-1:]])
         action = (2 * (controls[0] - self.low) / (self.high - self.low) - 1).astype(np.float32)
         return np.clip(action, -1, 1), info

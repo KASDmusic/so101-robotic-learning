@@ -439,6 +439,34 @@ def trajectory_compare(args, parser):
                 args.samples, args.repeats, args.rendezvous_weight)
 
 
+def hybrid_compare(args, parser):
+    import sys
+    sys.path.insert(0, str(ROOT / "src"))
+    from so101_robotic_learning.bounce_rl.mpc.evaluation import compare_hybrid
+    if args.timing_only and args.timing_report is None:
+        parser.error("--timing-only requires --timing-report")
+    if not args.timing_only:
+        compare_hybrid(args.config, args.output, args.seconds, args.seed, args.hybrid_config)
+    if args.timing_report is not None:
+        from so101_robotic_learning.bounce_rl.mpc.benchmark import benchmark_hybrid
+        benchmark_hybrid(args.timing_report, args.output / "paired_timing.json", args.samples,
+                         args.repeats, args.hybrid_config)
+
+
+def covariance_compare(args, parser):
+    import sys
+    sys.path.insert(0, str(ROOT / "src"))
+    from so101_robotic_learning.bounce_rl.mpc.evaluation import compare_covariance
+    if args.timing_only and args.timing_report is None:
+        parser.error("--timing-only requires --timing-report")
+    if not args.timing_only:
+        compare_covariance(args.config, args.output, args.seconds, args.seed, args.risk_config, args.hybrid_config)
+    if args.timing_report is not None:
+        from so101_robotic_learning.bounce_rl.mpc.benchmark import benchmark_covariance
+        benchmark_covariance(args.timing_report, args.output / "paired_timing.json",
+                             args.samples, args.repeats, args.risk_config)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -468,6 +496,29 @@ def main(argv=None):
     command.add_argument("--samples", type=int, default=12)
     command.add_argument("--repeats", type=int, default=3)
     command.set_defaults(handler=trajectory_compare, command_parser=command)
+    command = commands.add_parser("hybrid-compare", help="Compare ballistic history and hybrid state/covariance estimation with stereo.")
+    command.add_argument("--config", type=Path, required=True)
+    command.add_argument("--output", type=Path, required=True)
+    command.add_argument("--seconds", type=float, default=10.)
+    command.add_argument("--seed", type=int, default=84)
+    command.add_argument("--hybrid-config", type=Path)
+    command.add_argument("--timing-report", type=Path)
+    command.add_argument("--timing-only", action="store_true")
+    command.add_argument("--samples", type=int, default=12)
+    command.add_argument("--repeats", type=int, default=3)
+    command.set_defaults(handler=hybrid_compare, command_parser=command)
+    command = commands.add_parser("covariance-compare", help="Compare nominal and covariance impact-margin costs using the hybrid observer.")
+    command.add_argument("--config", type=Path, required=True)
+    command.add_argument("--output", type=Path, required=True)
+    command.add_argument("--seconds", type=float, default=10.)
+    command.add_argument("--seed", type=int, default=84)
+    command.add_argument("--risk-config", type=Path)
+    command.add_argument("--hybrid-config", type=Path)
+    command.add_argument("--timing-report", type=Path)
+    command.add_argument("--timing-only", action="store_true")
+    command.add_argument("--samples", type=int, default=12)
+    command.add_argument("--repeats", type=int, default=3)
+    command.set_defaults(handler=covariance_compare, command_parser=command)
     args = parser.parse_args(argv)
     args.handler(args, args.command_parser)
 

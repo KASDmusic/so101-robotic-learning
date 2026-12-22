@@ -41,7 +41,7 @@ def snapshot_sources(output):
 
 def run_episode(settings, directory, seconds, seed, source="vision", method="raw",
                 cameras=STEREO_CAMERAS, width=1920, height=1080, synchronous=False,
-                history_window=6, reset_threshold=.008, reuse=False, timeout=None):
+                history_window=6, reset_threshold=.008, reuse=False, timeout=None, hybrid_config=None):
     if seconds <= 0 or not np.isfinite(seconds) or abs(seconds / .04 - round(seconds / .04)) > 1e-6:
         raise ValueError("seconds must be a positive multiple of 40 ms")
     if seed < 0 or width < 1 or height < 1 or len(cameras) not in (1, 2) or len(set(cameras)) != len(cameras):
@@ -58,6 +58,10 @@ def run_episode(settings, directory, seconds, seed, source="vision", method="raw
                "--vision-reset-threshold", str(reset_threshold), "--config", str(config), "--report", str(report_path)]
     if synchronous:
         command.append("--sync")
+    if hybrid_config is not None:
+        path = directory / "hybrid_config.json"
+        path.write_text(json.dumps(hybrid_config, indent=2), encoding="utf-8")
+        command.extend(("--hybrid-config", str(path)))
     started = perf_counter()
     if not reuse or not report_path.exists():
         with (directory / "stdout.log").open("w", encoding="utf-8") as log:
@@ -81,6 +85,7 @@ def episode_metrics(report, seconds, report_path, elapsed=0.):
     capture = statistics([r["capture_seconds"] * 1000 for r in observations if r["capture_seconds"] > 0])
     measured = [r for r in observations if r["measured"]]
     selected = [p["robust_failure_fraction"] for p in plans if "robust_failure_fraction" in p]
+    observer = [r for r in observations if r.get("estimation_seconds", 0) > 0]
     return dict(task_metrics=metrics, decisions=len(report["steps"]),
                 full_survival=metrics["elapsed_sim_time_s"] >= seconds - 1e-6
                     and metrics["termination_reason"] is None and report["stop_reason"] is None,
@@ -89,6 +94,13 @@ def episode_metrics(report, seconds, report_path, elapsed=0.):
                 planning=named_ms(planner), job=named_ms(worker), worker_ms=worker, planning_ms=planner,
                 position_error_mm=statistics([r["position_error_m"] * 1000 for r in measured]),
                 velocity_error_m_s=statistics([r["velocity_error_m_s"] for r in measured]), capture_ms=capture,
+                estimation_ms=statistics([r["estimation_seconds"] * 1000 for r in observer]),
+                observer_total_ms=statistics([(r["estimation_seconds"] + (r.get("hybrid_diagnostics") or {}).get("kinematics_seconds", 0)) * 1000 for r in observer]),
+                rejected_measurements=sum(r.get("measurement_position_m") is not None and not r["measured"] for r in observations),
+                impact_mode_frames=sum((r.get("hybrid_diagnostics") or {}).get("mode") == "impact" for r in observations),
+                covariance_forecast_ms=statistics([p["covariance_forecast_seconds"] * 1000 for p in plans if "covariance_forecast_seconds" in p]),
+                risk_penalty=statistics([p["risk_penalty"] for p in plans if "risk_penalty" in p]),
+                risk_edge_overflow_m=statistics([p["risk_edge_overflow_m"] for p in plans if "risk_edge_overflow_m" in p]),
                 resets=sum(r.get("trajectory_diagnostics", {}).get("trajectory_reset", False) for r in observations),
                 planner_median_ms=planner["median"] if planner else None,
                 capture_median_ms=capture["median"] if capture else None,
@@ -143,7 +155,8 @@ def compare_cases(base, cases, output, seconds, seed, **options):
     for name in np.random.default_rng(seed).permutation(list(cases)):
         case = cases[name]
         _, result = run_episode(case["config"], output / name, seconds, seed,
-                                source=case.get("source", "vision"), method=case.get("method", "raw"), **options)
+                                source=case.get("source", "vision"), method=case.get("method", "raw"),
+                                hybrid_config=case.get("hybrid_config"), **options)
         payload["results"][name] = result
         (output / "comparison.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
         metrics = result["task_metrics"]
@@ -176,4 +189,29 @@ def compare_trajectory(config_path, output, seconds=6., seed=42, rendezvous_weig
     protected["mpc"]["rendezvous_weight"] = rendezvous_weight
     cases = dict(current_raw=dict(config=base), history_only=dict(config=base, method="trajectory"),
                  history_interception=dict(config=protected, method="trajectory"))
+    return compare_cases(base, cases, output, seconds, seed)
+
+
+def compare_hybrid(config_path, output, seconds=10., seed=84, hybrid_config_path=None):
+    from ..perception.hybrid import HybridConfig
+    base = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    base.setdefault("mpc", {})["robust"] = None
+    settings = {} if hybrid_config_path is None else json.loads(Path(hybrid_config_path).read_text(encoding="utf-8"))
+    config = asdict(HybridConfig(**settings))
+    cases = dict(trajectory=dict(config=base, method="trajectory"),
+                 hybrid=dict(config=base, method="hybrid", hybrid_config=config))
+    return compare_cases(base, cases, output, seconds, seed, history_window=8, reset_threshold=.002)
+
+
+def compare_covariance(config_path, output, seconds=10., seed=84, risk_config_path=None, hybrid_config_path=None):
+    from .interception import ImpactRiskConfig
+    from ..perception.hybrid import HybridConfig
+    base = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    base.setdefault("mpc", {}).update(robust=None, impact_risk=None)
+    risk = {} if risk_config_path is None else json.loads(Path(risk_config_path).read_text(encoding="utf-8"))
+    observer = {} if hybrid_config_path is None else json.loads(Path(hybrid_config_path).read_text(encoding="utf-8"))
+    protected = json.loads(json.dumps(base))
+    protected["mpc"]["impact_risk"] = asdict(ImpactRiskConfig(**risk))
+    cases = {name: dict(config=settings, method="hybrid", hybrid_config=asdict(HybridConfig(**observer)))
+             for name, settings in (("nominal", base), ("covariance", protected))}
     return compare_cases(base, cases, output, seconds, seed)

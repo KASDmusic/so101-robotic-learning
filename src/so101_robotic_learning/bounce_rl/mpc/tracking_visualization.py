@@ -15,7 +15,7 @@ from ..perception.stereo import StereoCalibration
 
 
 def prediction_errors(records, gravity):
-    """Use only the previous estimate to predict each next observation time."""
+    """Use logged hybrid priors, or a previous-estimate ballistic prediction."""
     gravity = np.asarray(gravity)
     result = []
     previous = None
@@ -27,6 +27,12 @@ def prediction_errors(records, gravity):
                 raise ValueError("Observation timestamps must increase")
             prediction = (np.array(previous["estimate_position_m"]) + dt * np.array(previous["estimate_velocity_m_s"])
                           + .5 * dt ** 2 * gravity)
+            prior = (row.get("hybrid_diagnostics") or {}).get("predicted_position_m")
+            if prior is not None:
+                # This prior was logged before the image measurement update.
+                prediction = np.asarray(prior, dtype=float)
+                if prediction.shape != (3,) or not np.isfinite(prediction).all():
+                    raise ValueError("Invalid recorded hybrid prediction")
         truth = np.array(row["true_position_m"])
         result.append(dict(time_s=row["time_s"],
                            prediction_m=None if prediction is None else prediction.tolist(),
@@ -181,7 +187,8 @@ def replay(report_path, gif_path, width=640, height=360, slowdown=1.):
             plot = Image.fromarray(np.asarray(fig.canvas.buffer_rgba())[:, :, :3].copy())
             canvas = Image.new("RGB", (2 * width, height + 60 + plot.height), "black")
             draw = ImageDraw.Draw(canvas)
-            draw.text((10, 4), f"MPC réglage A | t = {t:.2f} s | rebonds validés = {bounces}", fill="white", font=font)
+            label = "MPC A, estimateur hybride" if report["vision_filter"] == "hybrid" else "MPC réglage A"
+            draw.text((10, 4), f"{label} | t = {t:.2f} s | rebonds validés = {bounces}", fill="white", font=font)
             draw.text((10, 30), "Vert : contour RGB | Rose : prédiction avant mesure | zooms en bas à droite", fill="white", font=font)
             for i, panel in enumerate(panels):
                 canvas.paste(panel, (i * width, 60))
@@ -215,6 +222,9 @@ def replay(report_path, gif_path, width=640, height=360, slowdown=1.):
             writer.writeheader()
             writer.writerows({key: r[key] for key in writer.fieldnames} for r in errors)
         verification = dict(source_report=str(report_path), cameras=cameras, frames=len(frames),
+                            camera_positions_m=[origin.tolist() for origin in origins],
+                            camera_horizontal_distances_m=[float(np.linalg.norm(origin[:2])) for origin in origins],
+                            camera_fovy_deg=fovys,
                             camera_view_size=[width, height], controller_resolution=report["vision_resolution"],
                             simulated_duration_s=report["task_metrics"]["elapsed_sim_time_s"],
                             max_replay_error_m=max_error, max_observation_truth_error_m=max_observation_error,
@@ -222,7 +232,7 @@ def replay(report_path, gif_path, width=640, height=360, slowdown=1.):
                             notes=["Commands replayed without replanning. Full original trajectory verified.",
                                    "RGB outlines redetected at GIF resolution, for visualization only.",
                                    "Errors use original Full HD control estimates, not GIF detections.",
-                                   "Prediction uses the previous estimate and gravity before the next measurement.",
+                                   "Prediction uses a logged pre-measurement hybrid prior when available, otherwise previous estimate and gravity.",
                                    "Simulator truth is diagnostic only. No observation at the terminal post-step state."])
         gif_path.with_suffix(".json").write_text(json.dumps(verification, indent=2), encoding="utf-8")
         print(json.dumps(verification, indent=2), flush=True)

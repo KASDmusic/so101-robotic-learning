@@ -54,7 +54,7 @@ def _initialize_worker(model, frame_skip, config, bounce_config, replan_config):
     _worker_initial_config, _worker_replan_config = config, replan_config
 
 
-def _plan_in_worker(state, prefix, guess):
+def _plan_in_worker(state, prefix, guess, covariance=None):
     """Predict the handoff under the active plan, then optimize from there."""
     planner, data = _worker_planner, _worker_data
     started = perf_counter()
@@ -63,6 +63,24 @@ def _plan_in_worker(state, prefix, guess):
     if guess is None:
         planner.reset()
     planner.config = _worker_initial_config if guess is None else _worker_replan_config
+    covariance_predictor = None
+    covariance_started = perf_counter()
+    if planner.config.uses_covariance:
+        from .interception import state_covariance
+        from ..perception.hybrid import HybridBallFilter, HybridConfig, PaddleKinematics
+        covariance = state_covariance(covariance)
+        if len(prefix):
+            if not hasattr(planner, "risk_kinematics"):
+                joint = planner.model.body_jntadr[planner.model.geom_bodyid[planner.ball]]
+                planner.risk_kinematics = PaddleKinematics(planner.model, joint, planner.bounce_config.paddle_site)
+            covariance_predictor = HybridBallFilter(planner.model.opt.gravity, planner.radius,
+                HybridConfig(acceleration_std=planner.config.impact_risk.acceleration_std))
+            covariance_predictor.state = np.r_[data.qpos[planner.ball_qpos:planner.ball_qpos + 3],
+                                               data.qvel[planner.ball_dof:planner.ball_dof + 3]].copy()
+            covariance_predictor.covariance = covariance.copy()
+            covariance_predictor.time = float(data.time)
+            covariance_predictor.paddle = planner.risk_kinematics.update(data)
+    covariance_seconds = perf_counter() - covariance_started if planner.config.uses_covariance else 0.
     uncertainty = (None if planner.config.robust is None else
                    planner.robust_search.prepare(data, planner.config.robust, prefix))
     for ctrl in prefix:
@@ -71,7 +89,19 @@ def _plan_in_worker(state, prefix, guess):
             mujoco.mj_step(planner.model, data)
             # Match BounceEnv's synchronization after every physics substep.
             mujoco.mj_forward(planner.model, data)
-    controls, info = planner.plan(data, initial_guess=guess, uncertainty=uncertainty)
+        if covariance_predictor is not None:
+            covariance_started = perf_counter()
+            covariance_predictor.update(None, float(data.time), paddle=planner.risk_kinematics.update(data))
+            nominal = np.r_[data.qpos[planner.ball_qpos:planner.ball_qpos + 3], data.qvel[planner.ball_dof:planner.ball_dof + 3]]
+            bias = covariance_predictor.state - nominal
+            # Recenter the second moment conservatively around the MuJoCo
+            # handoff mean, retaining model/prediction disagreement.
+            covariance = covariance_predictor.covariance + np.outer(bias, bias)
+            covariance_predictor.state = nominal.copy()
+            covariance_predictor.covariance = covariance
+            covariance_seconds += perf_counter() - covariance_started
+    controls, info = planner.plan(data, initial_guess=guess, uncertainty=uncertainty, covariance=covariance)
+    info["covariance_forecast_seconds"] = covariance_seconds
     info["job_seconds"] = perf_counter() - started
     return CommandPlan(float(data.time), planner.dt, controls), info
 
@@ -128,7 +158,7 @@ class AsyncMPC:
         mujoco.mj_getState(self.model, data, state, mujoco.mjtState.mjSTATE_INTEGRATION)
         return state
 
-    def reset(self, data):
+    def reset(self, data, covariance=None):
         if self.closed:
             raise RuntimeError("MPC is closed.")
         # Discard any computation from the previous episode before bootstrapping.
@@ -138,11 +168,11 @@ class AsyncMPC:
         self.scheduled = None
         self.plan_records.clear()
         self.accepted_plans = self.late_plans = 0
-        self.plan, info = self.executor.submit(_plan_in_worker, self._snapshot(data), [], None).result()
+        self.plan, info = self.executor.submit(_plan_in_worker, self._snapshot(data), [], None, covariance).result()
         self._record(info, self.plan, "bootstrap", float(data.time))
         self.accepted_plans = 1
         self.last_time = float(data.time)
-        self._submit(data)
+        self._submit(data, covariance)
 
     def _record(self, info, plan, status, now):
         self.last_planning_seconds = info["planning_seconds"]
@@ -159,7 +189,7 @@ class AsyncMPC:
                 duration = info["planning_seconds"] * ratio + .01
             self.lead_steps = max(1, int(np.ceil(1.3 * duration / self.dt)))
 
-    def _submit(self, data):
+    def _submit(self, data, covariance=None):
         now = float(data.time)
         if self.pending is not None or self.scheduled is not None:
             return
@@ -172,9 +202,9 @@ class AsyncMPC:
             previous = prefix[index]
         handoff = now + self.lead_steps * self.dt
         guess = self.plan.tail(handoff, self.config.horizon)
-        self.pending = self.executor.submit(_plan_in_worker, self._snapshot(data), prefix, guess)
+        self.pending = self.executor.submit(_plan_in_worker, self._snapshot(data), prefix, guess, covariance)
 
-    def action(self, data):
+    def action(self, data, covariance=None):
         if self.closed:
             raise RuntimeError("MPC is closed.")
         if self.plan is None:
@@ -204,7 +234,7 @@ class AsyncMPC:
         ctrl = np.clip(ctrl, data.ctrl - max_change, data.ctrl + max_change)
         ctrl = np.clip(ctrl, self.low, self.high)
         action = (2 * (ctrl - self.low) / (self.high - self.low) - 1).astype(np.float32)
-        self._submit(data)
+        self._submit(data, covariance)
         return np.clip(action, -1, 1), {
             "planning_seconds": self.last_planning_seconds,
             "over_budget": self.last_planning_seconds > self.dt,

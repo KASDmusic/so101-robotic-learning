@@ -52,7 +52,10 @@ def recorded_states(report, count):
             mujoco.mj_getState(model, data, state, spec)
             states.append(state)
         data.ctrl[:] = step["motor_targets_rad"]
-        for _ in range(round(report["decision_interval_s"] / model.opt.timestep)):
+        substeps = round((step["sim_time_s"] - data.time) / model.opt.timestep)
+        if not 1 <= substeps <= round(report["decision_interval_s"] / model.opt.timestep):
+            raise ValueError("Invalid recorded physics step duration")
+        for _ in range(substeps):
             mujoco.mj_step(model, data)
             mujoco.mj_forward(model, data)
         error = float(np.max(np.abs(data.geom_xpos[ball] - step["ball_position_m"])))
@@ -83,7 +86,7 @@ def measurements(values):
                 max_ms=float(np.max(values) * 1000))
 
 
-def _paired_workers(report, configs, estimates, samples, repeats, reference_planner=None):
+def _paired_workers(report, configs, estimates, samples, repeats, reference_planner=None, covariances=None):
     """One timing engine for robust-search and trajectory-estimation ablations."""
     from . import async_mpc
     from ..perception.monocular import EstimatedBallState
@@ -122,7 +125,8 @@ def _paired_workers(report, configs, estimates, samples, repeats, reference_plan
         async_mpc._worker_initial_config = async_mpc._worker_replan_config = configs[name]
         guess = np.tile(prefixes[index][0], (configs[name].horizon, 1))
         started = perf_counter()
-        plan, info = async_mpc._plan_in_worker(states[name][index], prefixes[index], guess)
+        covariance = None if covariances is None else covariances[name][indices[index]]
+        plan, info = async_mpc._plan_in_worker(states[name][index], prefixes[index], guess, covariance)
         return perf_counter() - started, plan, info, guess
     try:
         for name in configs:
@@ -233,6 +237,94 @@ def benchmark_trajectory(config_path, reference_report, output, samples=12, repe
         fit_microseconds=statistics(np.asarray(fit_times) * 1e6), raw_accuracy=accuracy(raw_errors),
         history_accuracy=accuracy(errors), worker_ms={name: statistics(np.asarray(t) * 1000) for name, t in times.items()},
         raw_worker_seconds=times, raw_plans=records))
+
+
+def benchmark_hybrid(reference_report, output, samples=12, repeats=3, hybrid_config_path=None):
+    """Causal observer accuracy and paired worker timing on common stereo inputs."""
+    from .evaluation import statistics
+    from ..perception.hybrid import HybridBallFilter, HybridConfig, PaddleKinematics
+    from ..perception.trajectory import BallisticHistory
+    report = json.loads(Path(reference_report).read_text(encoding="utf-8"))
+    if report["vision_filter"] != "trajectory" or len(report.get("vision_cameras", [])) != 2 or not all(
+            "measurement_position_m" in r and (not r["measured"] or r["measurement_position_m"] is not None)
+            for r in report["perception_records"]):
+        raise ValueError("Require a trajectory report containing original stereo measurements")
+    values = {} if hybrid_config_path is None else json.loads(Path(hybrid_config_path).read_text(encoding="utf-8"))
+    config = HybridConfig(**values)
+    model, states, replay_error = recorded_states(report, len(report["steps"]))
+    ball = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "ball")
+    kinematics = PaddleKinematics(model, model.body_jntadr[model.geom_bodyid[ball]])
+    history = BallisticHistory(model.opt.gravity, report["vision_history_window"], report["vision_reset_threshold_m"])
+    hybrid = HybridBallFilter(model.opt.gravity, float(model.geom_size[ball, 0]), config)
+    feedback = mujoco.MjData(model)
+    estimates = dict(trajectory=[], hybrid=[])
+    times = dict(trajectory=[], hybrid=[])
+    rows = []
+    for row, state in zip(report["perception_records"], states):
+        mujoco.mj_setState(model, feedback, state, mujoco.mjtState.mjSTATE_INTEGRATION)
+        mujoco.mj_forward(model, feedback)
+        paddle = kinematics.update(feedback)
+        started = perf_counter()
+        p, v = (history.update(row["measurement_position_m"], row["time_s"])[:2]
+                if row["measured"] else history.predict(row["time_s"]))
+        times["trajectory"].append(perf_counter() - started)
+        np.testing.assert_allclose(p, row["estimate_position_m"], atol=1e-10)
+        np.testing.assert_allclose(v, row["estimate_velocity_m_s"], atol=1e-10)
+        estimates["trajectory"].append((p, v))
+        started = perf_counter()
+        hp, hv, P, diagnostic = hybrid.update(row["measurement_position_m"], row["time_s"],
+                                             row["measurement_covariance"], paddle)
+        times["hybrid"].append(perf_counter() - started)
+        estimates["hybrid"].append((hp, hv))
+        truth = np.r_[row["true_position_m"], row["true_velocity_m_s"]]
+        error = np.r_[hp, hv] - truth
+        rows.append(dict(time_s=row["time_s"], trajectory_position_error_m=row["position_error_m"],
+                         trajectory_velocity_error_m_s=row["velocity_error_m_s"],
+                         hybrid_position_error_m=float(np.linalg.norm(error[:3])),
+                         hybrid_velocity_error_m_s=float(np.linalg.norm(error[3:])),
+                         hybrid_error=error.tolist(), covariance=P.tolist(),
+                         within_two_sigma=(np.abs(error) <= 2 * np.sqrt(np.diag(P))).tolist(), **diagnostic))
+    cfg = MPCConfig(**report["replan_config"])
+    worker_times, records, _, _, count = _paired_workers(report, dict(trajectory=cfg, hybrid=cfg), estimates, samples, repeats)
+    accuracy = {}
+    for name in estimates:
+        accuracy[name] = dict(position_mm=statistics([r[name + "_position_error_m"] * 1000 for r in rows]),
+                              velocity_m_s=statistics([r[name + "_velocity_error_m_s"] for r in rows]))
+    return _save_measurement(output, dict(reference_report=str(reference_report), replay_error_m=replay_error,
+        samples=count, repeats=repeats, prefix_steps=2, accuracy=accuracy,
+        observer_ms={name: statistics(np.asarray(t) * 1000) for name, t in times.items()},
+        worker_ms={name: statistics(np.asarray(t) * 1000) for name, t in worker_times.items()},
+        marginal_two_sigma_coverage=np.mean([r["within_two_sigma"] for r in rows], axis=0).tolist(),
+        rows=rows, raw_worker_seconds=worker_times, raw_plans=records,
+        notes=["Both observers consume the same original stereo positions. Truth scores errors only.",
+               "Robot feedback reconstructed from recorded commands. Ball state excluded from kinematics.",
+               "Observer timing excludes triangulation, rendering and robot forward kinematics.",
+               "Covariance is an engineering approximation. Two-sigma coverage is marginal, not a joint guarantee."]))
+
+
+def benchmark_covariance(reference_report, output, samples=12, repeats=3, risk_config_path=None):
+    from .evaluation import statistics
+    from .interception import ImpactRiskConfig
+    report = json.loads(Path(reference_report).read_text(encoding="utf-8"))
+    if report["vision_filter"] != "hybrid" or any(r.get("state_covariance") is None for r in report["perception_records"]):
+        raise ValueError("Require a hybrid report with state covariance at every observation")
+    values = {} if risk_config_path is None else json.loads(Path(risk_config_path).read_text(encoding="utf-8"))
+    config = MPCConfig(**report["replan_config"])
+    nominal = replace(config, robust=None, impact_risk=None)
+    configs = dict(nominal=nominal, covariance=replace(nominal, impact_risk=ImpactRiskConfig(**values)))
+    estimates = [(r["estimate_position_m"], r["estimate_velocity_m_s"]) for r in report["perception_records"]]
+    covariance = [r["state_covariance"] for r in report["perception_records"]]
+    times, records, error, _, count = _paired_workers(report, configs, {name: estimates for name in configs},
+        samples, repeats, covariances=dict(nominal=[None] * len(estimates), covariance=covariance))
+    return _save_measurement(output, dict(reference_report=str(reference_report), replay_error_m=error,
+        samples=count, repeats=repeats, prefix_steps=2,
+        worker_ms={name: statistics(np.asarray(t) * 1000) for name, t in times.items()},
+        covariance_forecast_ms={name: statistics([r["covariance_forecast_seconds"] * 1000 for r in rows])
+                                 for name, rows in records.items()},
+        raw_worker_seconds=times, raw_plans=records,
+        notes=["Same hybrid means, covariance, encoder feedback, guesses and candidate seeds.",
+               "Interleaved worker calls with two committed steps, warmup excluded.",
+               "No camera rendering, state estimation, process startup or IPC."]))
 
 
 def benchmark(report_path, baseline_path, output, samples=12, repeats=3):

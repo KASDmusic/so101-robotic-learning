@@ -102,6 +102,64 @@ The asynchronous worker computes this reference after propagating the committed
 prefix, using the estimated state at plan activation. It never reads the live
 ball truth. No extra uncertainty rollouts are generated.
 
+## Optional covariance-aware impact margin
+
+Set `mpc.impact_risk` in the configuration, leaving `mpc.robust` as `null`:
+
+```json
+"impact_risk": {
+  "weight": 2000.0,
+  "sigma_scale": 2.5,
+  "paddle_radius": 0.075,
+  "edge_margin": 0.005,
+  "paddle_std": 0.002,
+  "timing_std": 0.002,
+  "acceleration_std": 0.5,
+  "min_approach_speed": 0.05
+}
+```
+
+The runner requires `--state-source vision --vision-filter hybrid`. The Python
+API accepts the corresponding estimated XYZ position/velocity covariance through
+`plan(..., covariance=P)`, `action(..., covariance=P)` and asynchronous
+`reset(..., covariance=P)`. `P` must be a finite symmetric positive semidefinite
+6x6 matrix, ordered `[x, y, z, vx, vy, vz]`. `None` or a zero `weight` in
+`impact_risk` disables this feature. Active scenario search and this cost cannot
+be combined.
+
+Each candidate gets an additional soft penalty on its predicted next contact:
+
+```text
+usable_radius = paddle_radius - ball_radius - edge_margin
+overflow = max(0, impact_distance + sigma_scale * impact_std - usable_radius)
+cost += weight * overflow**2
+```
+
+`impact_distance` is the radial distance from the paddle center. `impact_std`
+is the largest tangent-plane standard deviation, including uncertainty in the
+contact time. It depends on candidate paddle motion and orientation, incoming
+ball velocity, and propagated position/velocity covariance. Paddle position and
+execution timing errors add configurable uncertainty. Covariance propagation
+adds a constant acceleration-error assumption with standard deviation
+`acceleration_std`, contributing `acceleration_std**2 * time**4 / 4` to position
+variance. Invalid or receding contact predictions receive a missing-contact
+penalty. The score selects CEM elites during every generation.
+
+For asynchronous control, the worker first propagates covariance through the
+committed command prefix with the hybrid predictor. It conservatively includes
+disagreement between that predictor and the private MuJoCo forecast when
+recentering the covariance. No true live ball coordinates are supplied.
+
+This is a first-order, circular-paddle approximation of the next impact only.
+It uses ballistic flight and interpolated paddle poses. For contact beyond the
+planning horizon, the terminal paddle pose is held for up to 3 seconds. Radius,
+model error and confidence multiplier need calibration. These margins do not
+provide a certified collision probability or guarantee future bounces.
+
+The first close-camera comparison regressed from 4 bounces / 2.526 seconds to
+1 bounce / 2.124 seconds, so the feature remains off by default. See the
+[comparison command](../../../../scripts/bounce_rl/mpc/README.md#covariance-aware-impact-comparison).
+
 ## Optional robust sequence optimization
 
 Set `MPCConfig.robust` to `RobustSearchConfig(...)`, or add a `robust` object to

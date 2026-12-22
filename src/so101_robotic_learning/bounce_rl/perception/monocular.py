@@ -10,9 +10,14 @@ from .trajectory import BallisticHistory
 
 class MonocularBallTracker:
     """Only RGB, a calibration background, camera calibration and ball diameter."""
-    def __init__(self, background, fovy, camera_position, camera_rotation, ball_diameter=.04, ball_color="orange"):
+    def __init__(self, background, fovy, camera_position, camera_rotation, ball_diameter=.04,
+                 ball_color="orange", depth_range=(.15, 3.)):
         self.ball_diameter = float(ball_diameter)
         self.ball_color = ball_color
+        depths = np.asarray(depth_range, dtype=float)
+        if depths.shape != (2,) or not np.isfinite(depths).all() or not 0 < depths[0] < depths[1]:
+            raise ValueError("depth_range must contain increasing positive depths")
+        self.min_depth, self.max_depth = depths
         self.background = background.astype(np.int16)
         self.height, self.width = background.shape[:2]
         self.focal = self.height / (2 * np.tan(np.deg2rad(fovy) / 2))
@@ -37,8 +42,8 @@ class MonocularBallTracker:
         mask = ((difference > 12) & color).astype(np.uint8)
         count, labels, stats, centers = cv2.connectedComponentsWithStats(mask)
         candidates = []
-        min_d = self.focal * self.ball_diameter / 3.
-        max_d = self.focal * self.ball_diameter / .5
+        min_d = self.focal * self.ball_diameter / self.max_depth
+        max_d = self.focal * self.ball_diameter / self.min_depth
         for i in range(1, count):
             x, y, w, h, area = stats[i]
             diameter = 2 * np.sqrt(area / np.pi)
@@ -117,6 +122,11 @@ class BallEstimate:
     age_s: float
     capture_seconds: float
     detection: dict | None
+    covariance: np.ndarray | None = None
+    measurement_position: np.ndarray | None = None
+    measurement_covariance: np.ndarray | None = None
+    diagnostics: dict | None = None
+    estimation_seconds: float = 0.
 
 
 class TrackingLostError(RuntimeError):

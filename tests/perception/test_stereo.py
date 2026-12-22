@@ -8,7 +8,19 @@ import numpy as np
 
 from so101_robotic_learning.bounce_rl.perception.stereo import StereoCalibration, StereoBallSensor
 from so101_robotic_learning.bounce_rl.perception.monocular import TrackingLostError
+from so101_robotic_learning.bounce_rl.perception.hybrid import PaddleState
 from tests import PROJECT_ROOT
+
+
+class Renderer:
+    def __init__(self, *args, **kwargs):
+        pass
+    def update_scene(self, *args, **kwargs):
+        pass
+    def render(self):
+        return np.zeros((1080, 1920, 3), dtype=np.uint8)
+    def close(self):
+        pass
 
 
 class StereoTests(unittest.TestCase):
@@ -37,16 +49,27 @@ class StereoTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             StereoCalibration([self.origins[0]] * 2, self.rotations, self.fovys, 1920, 1080)
 
+    def test_external_camera_positions_and_aim_preserve_requested_geometry(self):
+        target = np.array([.22, 0, .52])
+        np.testing.assert_allclose(np.linalg.norm(self.origins[:, :2], axis=1), .5, atol=1e-8)
+        np.testing.assert_allclose(self.origins[:, 2], .95, atol=1e-12)
+        for origin, rotation in zip(self.origins, self.rotations):
+            toward = target - origin
+            toward /= np.linalg.norm(toward)
+            np.testing.assert_allclose(-rotation[:, 2], toward, atol=1e-8)
+
+    def test_rgb_detector_accepts_large_nearby_ball_without_true_position(self):
+        from so101_robotic_learning.bounce_rl.perception.monocular import MonocularBallTracker
+        import cv2
+        background = np.zeros((240, 320, 3), dtype=np.uint8)
+        rgb = background.copy()
+        cv2.circle(rgb, (160, 120), 20, (255, 90, 5), -1)
+        tracker = MonocularBallTracker(background, 55, np.zeros(3), np.eye(3))
+        detection = tracker.detect(rgb, 0.)
+        self.assertIsNotNone(detection)
+        self.assertLess(np.linalg.norm(detection["position"]), .5)
+
     def test_stereo_sensor_only_needs_rendering_and_timestamp_then_stops_on_loss(self):
-        class Renderer:
-            def __init__(self, *args, **kwargs):
-                pass
-            def update_scene(self, *args, **kwargs):
-                pass
-            def render(self):
-                return np.zeros((1080, 1920, 3), dtype=np.uint8)
-            def close(self):
-                pass
         with patch("mujoco.Renderer", Renderer):
             sensor = StereoBallSensor(self.model, self.data)
         self.addCleanup(sensor.close)
@@ -65,15 +88,6 @@ class StereoTests(unittest.TestCase):
             sensor.capture(scene)
 
     def test_history_sensor_uses_only_images_and_handles_a_missing_frame(self):
-        class Renderer:
-            def __init__(self, *args, **kwargs):
-                pass
-            def update_scene(self, *args, **kwargs):
-                pass
-            def render(self):
-                return np.zeros((1080, 1920, 3), dtype=np.uint8)
-            def close(self):
-                pass
         with patch("mujoco.Renderer", Renderer):
             sensor = StereoBallSensor(self.model, self.data, method="trajectory")
         self.addCleanup(sensor.close)
@@ -91,3 +105,27 @@ class StereoTests(unittest.TestCase):
         estimate = sensor.capture(scene)
         np.testing.assert_allclose(estimate.position, p + .12 * v + .5 * .12 ** 2 * g, atol=1e-10)
         self.assertFalse(estimate.measured)
+
+    def test_hybrid_sensor_returns_covariance_without_privileged_scene_fields(self):
+        with patch("mujoco.Renderer", Renderer):
+            sensor = StereoBallSensor(self.model, self.data, method="hybrid")
+        self.addCleanup(sensor.close)
+        paddle = PaddleState([.38, 0, .3], [0, 0, 1], [0, 0, 0], [0, 0, 0])
+        scene = SimpleNamespace(time=0.)
+        for timestamp in (0., .04, .08):
+            scene.time = timestamp
+            point = np.array([.38, 0, .7]) + .5 * timestamp ** 2 * self.model.opt.gravity
+            for tracker, center in zip(sensor.trackers, self.centers(point)):
+                tracker.detect = lambda *_, value=center: dict(center=value)
+            estimate = sensor.capture(scene, paddle=paddle)
+        self.assertEqual(estimate.covariance.shape, (6, 6))
+        np.testing.assert_allclose(estimate.velocity, .08 * self.model.opt.gravity, atol=1e-9)
+        self.assertGreater(np.linalg.eigvalsh(estimate.covariance).min(), 0)
+        sensor.trackers[0].detect = lambda *_: None
+        scene.time = .12
+        estimate = sensor.capture(scene, paddle=paddle)
+        self.assertFalse(estimate.measured)
+        self.assertGreater(estimate.age_s, 0)
+        scene.time = .24
+        with self.assertRaises(TrackingLostError):
+            sensor.capture(scene, paddle=paddle)

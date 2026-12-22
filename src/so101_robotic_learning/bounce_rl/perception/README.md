@@ -23,9 +23,16 @@ inside that interval. The ballistic filter can also lag after impacts.
 ## Stereo option
 
 `stereo.py` adds `StereoCalibration` and `StereoBallSensor`. The two fixed cameras
-`overview_cam` and `overview_cam_2` are at `(1.1, -1.3, 0.95)` and `(1.1, 1.3, 0.95)` m,
-with a 2.6 m baseline and 55° vertical field of view. The camera axes are mirrored
-to observe the same juggling region.
+`overview_cam` and `overview_cam_2` are at approximately `(0.323, -0.382, 0.95)`
+and `(0.323, 0.382, 0.95)` m. Each is 0.50 m from the robot base in the XY plane,
+with height unchanged at 0.95 m. Their baseline is about 0.763 m and the vertical
+field of view remains 55°. Both look toward `(0.22, 0, 0.52)` m to cover the arm
+and juggling region. Calibration is read from the current scene at initialization.
+
+The RGB detector accepts apparent sphere sizes corresponding to optical depths
+between 0.15 and 3 m (`MonocularBallTracker.depth_range`). The nearer limit supports
+these close cameras, whose distance to the ball can be less than 0.50 m. Blob
+selection still uses only RGB foreground/color/shape and image history.
 
 Both orange-ball detectors run on RGB images at the same simulation timestamp.
 OpenCV triangulation uses their image centers and calibrated projection matrices,
@@ -68,5 +75,61 @@ and the next measurement recovers velocity with gravity compensation. The
 
 The estimator does not model drag or spin and cannot resolve an impact between
 two measurements exactly. Thresholds require calibration with real camera noise.
+
+## Hybrid flight/impact observer with uncertainty
+
+`--vision-filter hybrid` enables a stereo Gaussian-sum observer with state
+`[position, velocity]` and a 6 by 6 covariance. It needs both fixed cameras and
+the paddle pose, linear velocity and angular velocity from robot encoders.
+`PaddleKinematics` computes these on private MuJoCo data, copying only robot
+joint coordinates and velocities. It reads no ball state, true contact labels
+or live paddle-state fields. The runner passes its output to `sensor.capture`.
+
+Each observation interval compares free flight with up to three impact-time
+hypotheses. A moving-plane model reflects relative velocity with uncertain
+restitution. Camera likelihoods weight and correct the hypotheses, and the
+observer moment-matches their means and covariances. Between-hypothesis variance
+is retained. Numerical sensitivities recompute contact time when perturbing the
+state, with extra covariance for restitution, plane height and impact velocity.
+This approximate hybrid Gaussian filter is not a certified Salted Kalman Filter.
+Mode probability refers to a possible impact during the observation interval,
+and is distinct from the task's validated bounce count.
+
+Missing or rejected observations advance the model without a measurement update.
+The 120 ms limit is measured since the last accepted observation. A normalized
+innovation gate rejects measurements incompatible with all hypotheses. No reset
+to zero velocity is performed at an inferred impact. The zero initial velocity
+prior is used only at initialization, with nonzero uncertainty.
+
+`HybridConfig` defaults are initial engineering assumptions, frozen before the
+comparison. `--hybrid-config path/to/settings.json` overrides its fields:
+
+```json
+{
+  "acceleration_std": 0.5,
+  "observation_floor": 0.001,
+  "initial_velocity_std": 0.5,
+  "restitution": 0.85,
+  "restitution_std": 0.15,
+  "plane_std": 0.003,
+  "impact_velocity_std": 0.2,
+  "paddle_radius": 0.09,
+  "contact_band": 0.01,
+  "innovation_gate": 25.0
+}
+```
+
+Distances are in meters, velocities in m/s and acceleration in m/s squared.
+The gate is a squared Mahalanobis distance, not a distance in millimeters.
+The history-window/reset-threshold options apply to the `trajectory` baseline,
+not to the recursive hybrid observer. The plane and circular face are approximations
+of the mesh, and tangential friction and spin are not estimated.
+
+`BallEstimate.covariance` exports the state covariance. Stereo estimates also
+expose original measured position and covariance, observer timing and diagnostic
+mode probabilities. Reports save these separately from simulator truth. The MPC
+still consumes the estimated mean with its existing cost. Covariance affects
+observer updates and is logged, without adding stochastic constraints to the MPC.
+Confidence estimates require validation and calibration on real sensors.
 
 [Back to Bounce RL](../README.md)

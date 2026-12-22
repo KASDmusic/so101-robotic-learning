@@ -7,6 +7,7 @@ import numpy as np
 
 from .monocular import BallEstimate, BallisticFilter, MonocularBallTracker, TrackingLostError
 from .trajectory import BallisticHistory
+from .hybrid import HybridBallFilter, HybridConfig
 
 
 class StereoCalibration:
@@ -53,9 +54,9 @@ class StereoBallSensor:
     """Two ideal synchronized RGB cameras; no true ball state enters estimation."""
     def __init__(self, model, initial_data, camera_names=("overview_cam", "overview_cam_2"),
                  width=1920, height=1080, method="raw", max_prediction_age=.12,
-                 history_window=6, reset_threshold=.008):
-        if method not in ("raw", "kalman", "trajectory") or len(camera_names) != 2:
-            raise ValueError("Choose two cameras and raw, kalman or trajectory estimation")
+                 history_window=6, reset_threshold=.008, hybrid_config=None):
+        if method not in ("raw", "kalman", "trajectory", "hybrid") or len(camera_names) != 2:
+            raise ValueError("Choose two cameras and raw, kalman, trajectory or hybrid estimation")
         if not np.isfinite(max_prediction_age) or max_prediction_age < 0:
             raise ValueError("max_prediction_age must be finite and nonnegative")
         self.model, self.method = model, method
@@ -69,6 +70,10 @@ class StereoBallSensor:
         model.vis.global_.offwidth = max(width, model.vis.global_.offwidth)
         model.vis.global_.offheight = max(height, model.vis.global_.offheight)
         ball = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "ball")
+        if ball < 0:
+            raise ValueError("A named ball geometry is required")
+        config = HybridConfig(**hybrid_config) if isinstance(hybrid_config, dict) else hybrid_config
+        self.hybrid = HybridBallFilter(self.gravity, float(model.geom_size[ball, 0]), config) if method == "hybrid" else None
         alpha = float(model.geom_rgba[ball, 3])
         try:
             for name in self.camera_names:
@@ -99,11 +104,13 @@ class StereoBallSensor:
         self.cached = None
         self.last_rgbs = []
 
-    def capture(self, camera_scene):
+    def capture(self, camera_scene, paddle=None):
         timestamp = float(camera_scene.time)
         if self.cached is not None and timestamp == self.cached.time_s:
             return self.cached
         started = perf_counter()
+        if self.hybrid is not None and paddle is None:
+            raise ValueError("Hybrid estimation requires paddle kinematics from robot encoders")
         detections = []
         self.last_rgbs = []
         for name, renderer, tracker in zip(self.camera_names, self.renderers, self.trackers):
@@ -120,6 +127,22 @@ class StereoBallSensor:
                     detection = dict(centers=centers, reprojection_error_px=error)
             except ValueError:
                 pass
+        estimation_started = perf_counter()
+        measurement = position.copy() if detection is not None else None
+        covariance = self.calibration.covariance(centers) if detection is not None else None
+        if self.hybrid is not None:
+            position, velocity, state_covariance, diagnostics = self.hybrid.update(measurement, timestamp, covariance, paddle)
+            accepted = diagnostics["measurement_accepted"]
+            if accepted:
+                self.last_measurement_time = timestamp
+            if self.last_measurement_time is None or timestamp - self.last_measurement_time > self.max_prediction_age + 1e-8:
+                raise TrackingLostError("No recent accepted stereo observation")
+            age = timestamp - self.last_measurement_time
+            self.cached = BallEstimate(position, velocity, timestamp, accepted, age, perf_counter() - started,
+                                       detection, covariance=state_covariance, measurement_position=measurement,
+                                       measurement_covariance=covariance, diagnostics=diagnostics,
+                                       estimation_seconds=perf_counter() - estimation_started)
+            return self.cached
         if detection is None:
             if self.last_measurement_time is None or timestamp - self.last_measurement_time > self.max_prediction_age + 1e-8:
                 raise TrackingLostError("No recent valid stereo observation")
@@ -127,7 +150,8 @@ class StereoBallSensor:
             if self.method == "trajectory":
                 position, velocity = self.history.predict(timestamp)
                 self.cached = BallEstimate(position, velocity, timestamp, False, age,
-                                           perf_counter() - started, None)
+                                           perf_counter() - started, None,
+                                           estimation_seconds=perf_counter() - estimation_started)
                 return self.cached
             if self.method == "kalman":
                 position, velocity = self.filter.state[:3], self.filter.state[3:]
@@ -141,14 +165,16 @@ class StereoBallSensor:
                         (position - self.last_position) / (timestamp - self.last_measurement_time))
             self.last_position, self.last_velocity = position.copy(), velocity.copy()
             self.last_measurement_time = timestamp
-            fp, fv = self.filter.update(position, timestamp, self.calibration.covariance(centers))
+            fp, fv = self.filter.update(position, timestamp, covariance)
             if self.method == "kalman":
                 position, velocity = fp, fv
             elif self.method == "trajectory":
                 position, velocity, diagnostics = self.history.update(position, timestamp)
                 detection.update(diagnostics)
         self.cached = BallEstimate(position.copy(), velocity.copy(), timestamp, detection is not None,
-                                   age, perf_counter() - started, detection)
+                                   age, perf_counter() - started, detection, measurement_position=measurement,
+                                   measurement_covariance=covariance,
+                                   estimation_seconds=perf_counter() - estimation_started)
         return self.cached
 
     def close(self):

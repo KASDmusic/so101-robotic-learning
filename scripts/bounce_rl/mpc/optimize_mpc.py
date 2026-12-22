@@ -507,6 +507,13 @@ def trajectory(args, parser):
                      args.benchmark_seed, args.top).run()
 
 
+def covariance(args, parser):
+    from so101_robotic_learning.bounce_rl.mpc.trajectory_search import CovarianceSearch
+    CovarianceSearch(args.config, args.output, args.trials, args.search_seconds,
+                     args.benchmark_seconds, args.seed, args.benchmark_seed,
+                     args.top, args.hybrid_config).run()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -527,6 +534,17 @@ def main(argv=None):
     command.add_argument("--benchmark-seed", type=int, default=84)
     command.add_argument("--top", type=int, default=2)
     command.set_defaults(handler=trajectory, command_parser=command)
+    command = commands.add_parser("covariance", help="Tune the covariance impact cost with hybrid stereo inputs.")
+    command.add_argument("--config", type=Path, required=True)
+    command.add_argument("--output", type=Path, required=True)
+    command.add_argument("--hybrid-config", type=Path)
+    command.add_argument("--trials", type=int, default=16)
+    command.add_argument("--search-seconds", type=float, default=6.)
+    command.add_argument("--benchmark-seconds", type=float, default=10.)
+    command.add_argument("--seed", type=int, default=42)
+    command.add_argument("--benchmark-seed", type=int, default=84)
+    command.add_argument("--top", type=int, default=2)
+    command.set_defaults(handler=covariance, command_parser=command)
     args = parser.parse_args(argv)
     args.handler(args, args.command_parser)
 

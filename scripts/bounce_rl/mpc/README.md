@@ -8,8 +8,8 @@ MPC tools are grouped into three scripts:
 | Script | Subcommands |
 |---|---|
 | `run_mpc.py` | `run` to control the robot, `replay` to render a saved report as a GIF |
-| `optimize_mpc.py` | `single` for one episode per configuration, `multi` for search with repeated validation |
-| `analyze_mpc.py` | `summary`, `timing`, `benchmark`, `vision-compare` and `robust-compare` |
+| `optimize_mpc.py` | `single`, `multi`, `trajectory` and `covariance` parameter searches |
+| `analyze_mpc.py` | `summary`, `timing`, `benchmark`, `vision-compare`, `robust-compare`, `trajectory-compare`, `hybrid-compare` and `covariance-compare` |
 
 Add `--help` after a script or subcommand to display its options.
 
@@ -69,11 +69,12 @@ positions, observation timestamps and bounce count against the original episode.
 Outlines are detected again from RGB at GIF resolution. They are visual annotations,
 not replacements for the original Full HD control measurements.
 
-The magenta marker predicts the current position from the previous estimated
-position/velocity and gravity, before consuming the current measurement. Errors
+For hybrid recordings, the magenta marker uses the logged flight/impact prior
+before the image measurement update. Other recordings use the previous estimated
+position/velocity and gravity. Errors
 compare that prediction and the corrected estimate separately against simulator
-truth in 3D. This is a one-observation-ahead ballistic prediction, not the entire
-MPC rollout or the predicted interception point. The first frame has no prediction.
+truth in 3D. This is a prediction at the next observation, not the entire MPC
+rollout or the predicted interception point. The first frame has no prediction.
 Truth is used only for offline diagnostics. The 2 mm reset threshold concerns
 prediction-versus-camera innovation, not prediction-versus-truth error.
 
@@ -212,6 +213,39 @@ at the current simulation time and physics pauses during rendering/processing.
 Slow real-time factors do not validate physical deadlines. Camera exposure,
 delivery latency and noisy motor feedback are not emulated.
 
+## Hybrid observer comparison
+
+```bash
+python scripts/bounce_rl/mpc/analyze_mpc.py hybrid-compare --config reports/trajectory_optimization/presets/selected_1/config.json --output runs/hybrid_mpc_comparison/new_closed_loop --seconds 10 --seed 84
+```
+
+This compares `trajectory` (eight measurements, 2 mm history reset) with `hybrid`
+using the same MPC configuration, initial state and seed, two Full HD cameras
+and no robust search. Cases run sequentially, once each, with source snapshots.
+`--hybrid-config` optionally supplies the observer settings JSON. The default
+observer parameters are not tuned from benchmark outcomes.
+
+To enable the observer for a normal run, use `--vision-filter hybrid` and
+`--vision-cameras overview_cam overview_cam_2`. Reports include state covariance,
+raw measured position/covariance, hypothesis diagnostics, estimation times and
+robot-kinematics timing. Truth is read afterwards for diagnostic errors only.
+
+The same recorded stereo observations can then compare estimator accuracy and
+paired MPC worker times, without rendering or new closed-loop episodes:
+
+```bash
+python scripts/bounce_rl/mpc/analyze_mpc.py hybrid-compare --config reports/trajectory_optimization/presets/selected_1/config.json --output runs/hybrid_mpc_comparison/new_timing --timing-only --timing-report runs/hybrid_mpc_comparison/closed_loop/trajectory/report.json --samples 12 --repeats 3
+```
+
+The reference must contain original measurements from the `trajectory` stereo
+baseline. Robot feedback is reconstructed from recorded commands and camera
+estimates replace ball state before planning. Early failure partway through a
+control interval is replayed with its actual recorded substep count.
+The offline report includes marginal two-sigma coverage, which is an empirical
+diagnostic and not a joint probabilistic guarantee. Live observer timing includes
+covariance calculation, and its total includes robot forward kinematics. Offline
+filter timing excludes both triangulation and robot forward kinematics.
+
 ## Trajectory and interception parameter optimization
 
 ```bash
@@ -323,5 +357,72 @@ estimates and forecasts the same two-step committed prefix for every alternative
 Warmup, rendering, process startup, IPC and sleeps are excluded. Supplying
 `--reference-planner path/to/archived/mpc.py` also checks that disabled robust search
 preserves the prior nominal planner's commands and costs.
+
+## Covariance-aware impact comparison
+
+### Parameter optimization
+
+```bash
+python scripts/bounce_rl/mpc/optimize_mpc.py covariance --config path/to/config.json --output runs/covariance_optimization --trials 16 --search-seconds 6 --benchmark-seconds 10 --seed 42 --benchmark-seed 84 --top 2
+```
+
+This sequential TPE search varies only the impact-cost weight (1–2000, log),
+uncertainty multiplier (1–3), edge margin (0–10 mm), and assumed acceleration
+error (0.02–0.5 m/s², log). Paddle radius, position/timing noise, measured observer
+settings, CEM parameters, scene and cameras remain fixed. The acceleration scale
+affects the cost forecast and committed-prefix covariance prediction, not the
+camera observer. These are control-cost tuning assumptions, not a sensor-noise
+calibration or a demonstrated safety bound.
+
+There is one episode per configuration during search. Full-duration survival is
+ranked first, then survival time, streak and bounce count. The two finalists are
+selected before the benchmark, which uses a distinct seed and compares them to
+nominal MPC and the initial covariance-cost settings. A duplicate finalist/control
+configuration shares one benchmark episode, with its names saved as aliases.
+The longer benchmark is still one episode per distinct configuration, so its
+results are exploratory rather than a reliability estimate.
+
+An optional `--hybrid-config hybrid.json` fixes the same observer for every case.
+`progress.json` shows the running phase/configuration, `cases.json` contains
+completed episodes, and `presets/selected_1/config.json` and `selected_2/config.json`
+contain the finalists. `results.json` contains their final benchmark metrics.
+Optuna state, source snapshots and the protocol are saved. Repeating the same
+command resumes completed cases. Changed sources/protocol require a new output
+directory. A stale `.run.lock` after a forced process kill must be inspected
+before resuming to avoid concurrent experiments.
+
+In PowerShell, inspect progress with:
+
+```powershell
+Get-Content runs/covariance_optimization/progress.json
+```
+
+### Fixed-configuration comparison
+
+Compare nominal and covariance-aware costs with the same hybrid observer, two
+Full HD cameras and asynchronous control. Each variant runs once, with a
+10-second simulation limit by default:
+
+```bash
+python scripts/bounce_rl/mpc/analyze_mpc.py covariance-compare --config path/to/config.json --output runs/covariance_comparison --seconds 10 --seed 84
+```
+
+Optional `--risk-config risk.json` overrides the
+[impact margin settings](../../../src/so101_robotic_learning/bounce_rl/mpc/README.md#optional-covariance-aware-impact-margin).
+The JSON contains only the `impact_risk` object. `--hybrid-config hybrid.json`
+sets the same observer settings for both variants. Reports, configuration and
+source snapshots are saved for both episodes. The normal runner keeps this
+cost disabled unless `mpc.impact_risk` is explicitly supplied.
+
+For paired timing on identical saved hybrid means and covariance, using a
+two-step committed prefix, 12 states and 3 repetitions per state:
+
+```bash
+python scripts/bounce_rl/mpc/analyze_mpc.py covariance-compare --config path/to/config.json --output runs/covariance_timing --timing-only --timing-report path/to/hybrid/report.json --samples 12 --repeats 3
+```
+
+This timing excludes rendering, estimation, startup and IPC. The covariance
+forecast and candidate cost are included. One closed-loop episode does not
+establish a reliability improvement, and the first tested settings regressed.
 
 [Back to scripts](../README.md)

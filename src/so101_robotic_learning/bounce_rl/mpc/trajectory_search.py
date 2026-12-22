@@ -1,6 +1,8 @@
 """Sequential, resumable RGB-only trajectory/interception parameter search."""
 import hashlib
 import json
+import os
+from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
@@ -8,6 +10,8 @@ import optuna
 
 from ..perception.trajectory import BallisticHistory
 from .evaluation import ROOT, run_episode, snapshot_sources
+from .interception import ImpactRiskConfig
+from ..perception.hybrid import HybridConfig
 
 
 def estimator_grid(report):
@@ -166,3 +170,147 @@ class TrajectorySearch:
         self.save("results.json", dict(estimator_grid=self.grid, selected=selected,
                                        benchmark=[r for r in self.cases if r["phase"] == "benchmark"]))
         return self.cases
+
+
+class CovarianceSearch:
+    """Tune only the impact margin, then evaluate fixed finalists on a new seed."""
+
+    def __init__(self, config, output, trials=16, search_seconds=6., benchmark_seconds=10.,
+                 seed=42, benchmark_seed=84, top=2, hybrid_config=None):
+        if trials < 1 or not 1 <= top <= trials or seed < 0 or benchmark_seed < 0 or seed == benchmark_seed:
+            raise ValueError("Require positive counts, top <= trials, and distinct nonnegative seeds")
+        for duration in (search_seconds, benchmark_seconds):
+            if not np.isfinite(duration) or duration <= 0 or abs(duration / .04 - round(duration / .04)) > 1e-6:
+                raise ValueError("Durations must be positive multiples of 40 ms")
+        self.output = Path(output).resolve()
+        self.output.mkdir(parents=True, exist_ok=True)
+        self.base = json.loads(Path(config).read_text(encoding="utf-8"))
+        self.base.setdefault("mpc", {}).update(robust=None, impact_risk=None)
+        values = {} if hybrid_config is None else json.loads(Path(hybrid_config).read_text(encoding="utf-8"))
+        self.observer = asdict(HybridConfig(**values))
+        self.trials, self.top = trials, top
+        self.search_seconds, self.benchmark_seconds = search_seconds, benchmark_seconds
+        self.seed, self.benchmark_seed = seed, benchmark_seed
+        self.space = dict(weight=[1., 2000.], sigma_scale=[1., 3.],
+                          edge_margin=[0., .01], acceleration_std=[.02, .5])
+        protocol = dict(config=self.base, hybrid_config=self.observer, trials=trials, top=top,
+                        search_seconds=search_seconds, benchmark_seconds=benchmark_seconds,
+                        seed=seed, benchmark_seed=benchmark_seed, search_space=self.space,
+                        fixed_risk=asdict(ImpactRiskConfig()), cameras=["overview_cam", "overview_cam_2"],
+                        resolution=[1920, 1080], episodes_per_configuration_per_phase=1,
+                        objective="full survival, then survival time, then streak and bounces",
+                        sampler="TPE, six startup trials, log weight and acceleration scale")
+        path = self.output / "protocol.json"
+        if path.exists() and json.loads(path.read_text(encoding="utf-8")) != protocol:
+            raise ValueError("Search protocol changed. Use a new output directory.")
+        self.save("protocol.json", protocol)
+        hashes = self.output / "source_sha256.json"
+        if hashes.exists():
+            old = json.loads(hashes.read_text(encoding="utf-8"))
+            if any(hashlib.sha256((ROOT / name).read_bytes()).hexdigest() != value for name, value in old.items()):
+                raise ValueError("Sources changed since search started. Use a new output directory.")
+        else:
+            self.save("source_sha256.json", snapshot_sources(self.output))
+        path = self.output / "cases.json"
+        self.cases = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+
+    def save(self, name, data):
+        path = self.output / name
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        temporary.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        temporary.replace(path)
+
+    def episode(self, params, phase, label, seed, seconds):
+        settings = json.loads(json.dumps(self.base))
+        settings["mpc"]["impact_risk"] = None if params is None else asdict(ImpactRiskConfig(**params))
+        identity = dict(settings=settings, phase=phase, seed=seed, seconds=seconds, observer=self.observer)
+        digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
+        cached = next((r for r in self.cases if r["id"] == digest), None)
+        if cached is not None:
+            if label not in cached["aliases"]:
+                cached["aliases"].append(label)
+                self.save("cases.json", self.cases)
+            return cached
+        self.save("progress.json", dict(phase=phase, running=label, case_id=digest, params=params,
+                                        completed_search=sum(r["phase"] == "search" for r in self.cases)))
+        directory = self.output / phase / digest
+        report, stats = run_episode(settings, directory, seconds, seed, method="hybrid",
+                                    hybrid_config=self.observer, reuse=True, timeout=max(300, seconds * 120))
+        metrics = report["task_metrics"]
+        row = dict(id=digest, phase=phase, label=label, aliases=[label], seed=seed, seconds=seconds, params=params,
+                   survival_s=metrics["elapsed_sim_time_s"], full_survival=stats["full_survival"],
+                   bounces=metrics["valid_bounces"], streak=metrics["max_consecutive_bounces"],
+                   stop_reason=stats["stop_reason"], worker_ms=stats["worker_ms"],
+                   planning_ms=stats["planning_ms"], covariance_forecast_ms=stats["covariance_forecast_ms"],
+                   camera_ms=stats["capture_ms"], late_plans=report["late_plans"],
+                   exhausted=report["buffer_exhausted_steps"], risk_penalty=stats["risk_penalty"],
+                   report=str(directory / "report.json"), config=str(directory / "config.json"))
+        row["score"] = episode_score(row)
+        self.cases.append(row)
+        self.save("cases.json", self.cases)
+        print(f"{phase} {label}: {row['bounces']} bounces, streak {row['streak']}, "
+              f"survival {row['survival_s']:.3f}/{seconds:g}s", flush=True)
+        return row
+
+    def run(self):
+        lock = self.output / ".run.lock"
+        descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        with os.fdopen(descriptor, "w") as handle:
+            handle.write(str(os.getpid()))
+        try:
+            return self._run()
+        finally:
+            if hasattr(self, "storage"):
+                self.storage.remove_session()
+                self.storage.engine.dispose()
+            lock.unlink()
+
+    def _run(self):
+        self.episode(None, "reference", "nominal", self.seed, self.search_seconds)
+        # Optuna formats storage URLs, so literal braces in Windows paths need escaping.
+        storage = ("sqlite:///" + (self.output / "study.sqlite3").as_posix()).replace("{", "{{").replace("}", "}}")
+        self.storage = optuna.storages.RDBStorage(storage)
+        study = optuna.create_study(study_name="covariance", storage=self.storage,
+            load_if_exists=True, direction="maximize",
+            sampler=optuna.samplers.TPESampler(seed=self.seed, n_startup_trials=6))
+        # A saved case can finish an interrupted Optuna transaction without a new episode.
+        for trial in study.get_trials(states=[optuna.trial.TrialState.RUNNING]):
+            saved = next((r for r in self.cases if r["phase"] == "search" and r["params"] == trial.params), None)
+            if saved is None:
+                raise RuntimeError("An interrupted trial has no saved case. Inspect it before resuming.")
+            study.tell(trial.number, saved["score"])
+        if not study.trials:
+            for params in (dict(weight=2000., sigma_scale=2.5, edge_margin=.005, acceleration_std=.5),
+                           dict(weight=100., sigma_scale=2., edge_margin=.005, acceleration_std=.1),
+                           dict(weight=10., sigma_scale=1., edge_margin=.002, acceleration_std=.05),
+                           dict(weight=500., sigma_scale=2., edge_margin=.005, acceleration_std=.05)):
+                study.enqueue_trial(params, skip_if_exists=True)
+        def objective(trial):
+            params = {name: trial.suggest_float(name, *bounds, log=name in ("weight", "acceleration_std"))
+                      for name, bounds in self.space.items()}
+            if any(t.state == optuna.trial.TrialState.COMPLETE and t.params == params for t in study.trials):
+                raise optuna.TrialPruned("Duplicate configuration, no additional episode")
+            row = self.episode(params, "search", f"trial_{trial.number:03}", self.seed, self.search_seconds)
+            trial.set_user_attr("case_id", row["id"])
+            return row["score"]
+        finished = sum(t.state in (optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.PRUNED) for t in study.trials)
+        study.optimize(objective, n_trials=max(0, self.trials - finished), n_jobs=1, gc_after_trial=True)
+        selected = sorted((r for r in self.cases if r["phase"] == "search"),
+                          key=lambda r: r["score"], reverse=True)[:self.top]
+        self.save("selected.json", selected)
+        for i, row in enumerate(selected, 1):
+            path = self.output / "presets" / f"selected_{i}"
+            path.mkdir(parents=True, exist_ok=True)
+            (path / "config.json").write_bytes(Path(row["config"]).read_bytes())
+            (path / "risk_config.json").write_text(json.dumps(asdict(ImpactRiskConfig(**row["params"])), indent=2), encoding="utf-8")
+        candidates = [("current_nominal", None), ("original_risk", asdict(ImpactRiskConfig())),
+                      *[(f"selected_{i}", row["params"]) for i, row in enumerate(selected, 1)]]
+        for index in np.random.default_rng(self.benchmark_seed).permutation(len(candidates)):
+            name, params = candidates[index]
+            self.episode(params, "benchmark", name, self.benchmark_seed, self.benchmark_seconds)
+        result = dict(selected=selected, reference=[r for r in self.cases if r["phase"] == "reference"],
+                      benchmark=[r for r in self.cases if r["phase"] == "benchmark"])
+        self.save("results.json", result)
+        self.save("progress.json", dict(phase="completed", search_cases=sum(r["phase"] == "search" for r in self.cases),
+                                        benchmark_cases=len(result["benchmark"])))
+        return result

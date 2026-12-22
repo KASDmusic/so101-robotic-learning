@@ -10,14 +10,107 @@ import cv2
 import numpy as np
 
 from so101_robotic_learning.bounce_rl.mpc import evaluation
-from so101_robotic_learning.bounce_rl.mpc.interception import reference, cost
+from so101_robotic_learning.bounce_rl.mpc.interception import reference, cost, ImpactRiskConfig, impact_risk_cost, state_covariance
 from so101_robotic_learning.bounce_rl.mpc.mpc import MPCConfig
 from so101_robotic_learning.bounce_rl.mpc.tracking_visualization import prediction_errors, detected_outline
 from so101_robotic_learning.bounce_rl.perception.monocular import MonocularBallTracker
-from so101_robotic_learning.bounce_rl.mpc.trajectory_search import estimator_grid, episode_score
+from so101_robotic_learning.bounce_rl.mpc.trajectory_search import estimator_grid, episode_score, CovarianceSearch
 
 
 class InterceptionTests(unittest.TestCase):
+    def test_planner_requires_covariance_and_records_selected_candidate_risk(self):
+        import mujoco
+        from tests import PROJECT_ROOT
+        from so101_robotic_learning.bounce_rl.mpc.mpc import ShootingMPC
+        model = mujoco.MjModel.from_xml_path(str(PROJECT_ROOT / "assets/mjcf/so101_new_calib copy.xml"))
+        data = mujoco.MjData(model)
+        mujoco.mj_forward(model, data)
+        config = MPCConfig(horizon=4, knots=2, population=8, elites=2, iterations=1, threads=1, impact_risk={})
+        with self.assertRaises(ValueError):
+            state_covariance(np.eye(6) * np.nan)
+        planner = ShootingMPC(model, config=config)
+        self.addCleanup(planner.close)
+        before = data.qpos.copy()
+        with self.assertRaises(ValueError):
+            planner.plan(data)
+        controls, info = planner.plan(data, covariance=np.eye(6) * 1e-4)
+        self.assertEqual(info["cost_mode"], "covariance_impact")
+        self.assertTrue(info["covariance_used"])
+        self.assertTrue(np.isfinite(info["risk_penalty"]))
+        self.assertTrue(np.isfinite(controls).all())
+        np.testing.assert_array_equal(data.qpos, before)
+        nominal = ShootingMPC(model, config=replace(config, impact_risk=None))
+        disabled = ShootingMPC(model, config=replace(config, impact_risk={"weight": 0.}))
+        self.addCleanup(nominal.close)
+        self.addCleanup(disabled.close)
+        expected, expected_info = nominal.plan(data)
+        actual, actual_info = disabled.plan(data)
+        np.testing.assert_array_equal(actual, expected)
+        self.assertEqual(actual_info["predicted_cost"], expected_info["predicted_cost"])
+
+    def test_async_forecast_advances_covariance_through_committed_prefix(self):
+        import mujoco
+        from tests import PROJECT_ROOT
+        from so101_robotic_learning.bounce_rl.mpc import async_mpc
+        model = mujoco.MjModel.from_xml_path(str(PROJECT_ROOT / "assets/mjcf/so101_new_calib copy.xml"))
+        data = mujoco.MjData(model)
+        mujoco.mj_forward(model, data)
+        config = MPCConfig(horizon=4, knots=2, population=8, elites=2, iterations=1, threads=1, impact_risk={})
+        async_mpc._initialize_worker(model, 20, config, None, config)
+        self.addCleanup(async_mpc._close_worker)
+        snapshot = np.empty(mujoco.mj_stateSize(model, mujoco.mjtState.mjSTATE_INTEGRATION))
+        mujoco.mj_getState(model, data, snapshot, mujoco.mjtState.mjSTATE_INTEGRATION)
+        planner = async_mpc._worker_planner
+        covariance = np.eye(6) * 1e-4
+        with patch.object(planner, "plan", wraps=planner.plan) as plan:
+            result, info = async_mpc._plan_in_worker(snapshot, np.tile(data.ctrl, (2, 1)),
+                                                    np.tile(data.ctrl, (4, 1)), covariance)
+        forwarded = plan.call_args.kwargs["covariance"]
+        self.assertGreater(np.trace(forwarded), np.trace(covariance))
+        self.assertAlmostEqual(result.start_time, .08)
+        self.assertGreater(info["covariance_forecast_seconds"], 0)
+        np.testing.assert_array_equal(covariance, np.eye(6) * 1e-4)
+
+    def test_covariance_risk_penalizes_uncertain_edge_contacts_more_than_center(self):
+        cfg = ImpactRiskConfig(acceleration_std=0., paddle_std=0., timing_std=0.)
+        paddle = np.zeros((2, 8, 3))
+        paddle[:, :, 2] = .3
+        paddle[1, :, 0] = .04
+        normals = np.tile([0., 0., 1.], (2, 8, 1))
+        args = (paddle, normals, np.array([0., 0., .3]), np.array([0., 0., 1.]),
+                np.array([0., 0., .7]), np.zeros(3))
+        low, _ = impact_risk_cost(*args, np.eye(6) * 1e-10, np.array([0., 0., -9.81]), .04, .02, cfg)
+        P = np.diag([.01 ** 2, .01 ** 2, .001 ** 2, .001 ** 2, .001 ** 2, .001 ** 2])
+        high, diagnostics = impact_risk_cost(*args, P, np.array([0., 0., -9.81]), .04, .02, cfg)
+        self.assertAlmostEqual(low[0], 0)
+        self.assertAlmostEqual(low[1], 0)
+        self.assertAlmostEqual(high[0], 0)
+        self.assertGreater(high[1], high[0])
+        self.assertGreater(diagnostics["risk_impact_sigma_m"][1], .009)
+        self.assertLess(diagnostics["risk_contact_time_s"][0], .32)
+
+    def test_impact_covariance_includes_vertical_uncertainty_and_lateral_velocity(self):
+        paddle = np.tile([0., 0., .3], (1, 8, 1))
+        normals = np.tile([0., 0., 1.], (1, 8, 1))
+        P = np.diag([1e-8, 1e-8, .01 ** 2, 1e-8, 1e-8, 1e-8])
+        def sigma(velocity):
+            _, diagnostic = impact_risk_cost(paddle, normals, np.array([0., 0., .3]), np.array([0., 0., 1.]),
+                np.array([0., 0., .7]), np.array(velocity), P, np.array([0., 0., -9.81]), .04, .02,
+                ImpactRiskConfig(acceleration_std=0., paddle_std=0., timing_std=0.))
+            return diagnostic["risk_impact_sigma_m"][0]
+        self.assertGreater(sigma([1., 0, 0]), sigma([0., 0, 0]) * 5)
+
+    def test_covariance_validation_and_risk_json_config(self):
+        for value in (None, np.eye(3), np.diag([1, 1, 1, 1, 1, -1])):
+            with self.assertRaises(ValueError):
+                state_covariance(value)
+        cfg = MPCConfig(impact_risk={"weight": 1000.})
+        self.assertTrue(cfg.uses_covariance)
+        self.assertIsInstance(cfg.impact_risk, ImpactRiskConfig)
+        self.assertFalse(replace(cfg, impact_risk={"weight": 0.}).uses_covariance)
+        with self.assertRaises(ValueError):
+            MPCConfig(impact_risk={}, robust={})
+
     def test_reference_is_descending_and_uses_supplied_handoff_state(self):
         g = np.array([0., 0., -9.81])
         p, v = np.array([.38, 0, .7]), np.zeros(3)
@@ -56,6 +149,14 @@ class InterceptionTests(unittest.TestCase):
 
 
 class TrackingVisualizationTests(unittest.TestCase):
+    def test_logged_hybrid_prior_is_used_instead_of_ballistic_extrapolation(self):
+        rows = [dict(time_s=0., estimate_position_m=[0, 0, .3], estimate_velocity_m_s=[0, 0, -2], true_position_m=[0, 0, .3]),
+                dict(time_s=.04, estimate_position_m=[0, 0, .4], estimate_velocity_m_s=[0, 0, 2], true_position_m=[0, 0, .4],
+                     hybrid_diagnostics=dict(predicted_position_m=[0, 0, .39]))]
+        result = prediction_errors(rows, [0, 0, -9.81])
+        self.assertAlmostEqual(result[1]["prediction_error_mm"], 10.)
+        self.assertEqual(result[1]["prediction_m"], [0, 0, .39])
+
     def test_error_uses_previous_estimate_and_exposes_a_velocity_change(self):
         g = np.array([0., 0., -9.81])
         p = np.array([.38, 0, .7])
@@ -84,6 +185,40 @@ class TrackingVisualizationTests(unittest.TestCase):
 
 
 class TrajectorySearchTests(unittest.TestCase):
+    def test_covariance_search_separates_selection_from_benchmark_and_caches_cases(self):
+        from so101_robotic_learning.bounce_rl.mpc import trajectory_search as search
+        def fake_episode(settings, directory, seconds, seed, **kwargs):
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "config.json").write_text(json.dumps(settings))
+            risk = settings["mpc"]["impact_risk"]
+            duration = 1. if risk is None else 2.
+            report = dict(task_metrics=dict(elapsed_sim_time_s=duration, valid_bounces=2,
+                                           max_consecutive_bounces=2), late_plans=0, buffer_exhausted_steps=0)
+            stats = dict(full_survival=False, stop_reason="ball_fell", worker_ms=dict(median=20.),
+                         planning_ms=None, covariance_forecast_ms=None, capture_ms=None, risk_penalty=None)
+            return report, stats
+        with tempfile.TemporaryDirectory() as temporary, \
+             patch.object(search, "snapshot_sources", return_value={}), \
+             patch.object(search, "run_episode", side_effect=fake_episode) as run:
+            root = Path(temporary)
+            config = root / "config.json"
+            config.write_text(json.dumps(dict(mpc=dict(impact_risk={"weight": 300.}))))
+            experiment = CovarianceSearch(config, root / "search", trials=1, top=1)
+            result = experiment.run()
+            self.assertEqual(len(result["selected"]), 1)
+            self.assertEqual(result["selected"][0]["seed"], 42)
+            self.assertTrue(all(r["seed"] == 84 and r["seconds"] == 10. for r in result["benchmark"]))
+            self.assertEqual(run.call_count, 4)  # Finalist equals original risk, no repeated episode.
+            original = next(r for r in result["benchmark"] if r["params"] is not None)
+            self.assertEqual(set(original["aliases"]), {"original_risk", "selected_1"})
+            self.assertTrue(all(call.kwargs["method"] == "hybrid" for call in run.call_args_list))
+            self.assertTrue(all(call.kwargs["hybrid_config"] == experiment.observer for call in run.call_args_list))
+            self.assertIsNone(experiment.base["mpc"]["impact_risk"])
+            experiment.run()
+            self.assertEqual(run.call_count, 4)
+            with self.assertRaises(ValueError):
+                CovarianceSearch(config, root / "search", trials=1, top=1, benchmark_seed=42)
+
     def test_grid_evaluates_fits_on_measured_positions_and_truth_only_scores(self):
         g = np.array([0., 0., -9.81])
         rows = []
@@ -110,6 +245,30 @@ class TrajectorySearchTests(unittest.TestCase):
 
 
 class EvaluationTests(unittest.TestCase):
+    def test_recorded_states_replays_a_partial_final_control_step(self):
+        import mujoco
+        from tests import PROJECT_ROOT
+        from so101_robotic_learning.bounce_rl.mpc.benchmark import recorded_states
+        xml = str(PROJECT_ROOT / "assets/mjcf/so101_new_calib copy.xml")
+        model = mujoco.MjModel.from_xml_path(xml)
+        model.opt.timestep = .002
+        model.opt.gravity[:] = [0, 0, -9.81]
+        ball = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "ball")
+        model.body_mass[model.geom_bodyid[ball]] = .003
+        data = mujoco.MjData(model)
+        mujoco.mj_forward(model, data)
+        targets = data.ctrl.copy()
+        for _ in range(5):
+            mujoco.mj_step(model, data)
+            mujoco.mj_forward(model, data)
+        report = dict(xml=xml, gravity_m_s2=9.81, bounce_config=dict(ball_geom="ball"),
+                      initial_pose="xml", initial_ball_position_override=None, decision_interval_s=.04,
+                      steps=[dict(motor_targets_rad=targets.tolist(), sim_time_s=float(data.time),
+                                  ball_position_m=data.geom_xpos[ball].tolist())])
+        _, states, error = recorded_states(report, 1)
+        self.assertEqual(len(states), 1)
+        self.assertEqual(error, 0)
+
     def fake_episode(self, command, **kwargs):
         path = Path(command[command.index("--report") + 1])
         sync = "--sync" in command
@@ -151,6 +310,11 @@ class EvaluationTests(unittest.TestCase):
             self.assertEqual(trajectory["variants"]["history_interception"]["mpc"]["rendezvous_weight"], 500)
             self.assertEqual(run.call_count, 10)
             self.assertTrue(all("--vision-history-window" in call.args[0] for call in run.call_args_list))
+            covariance = evaluation.compare_covariance(config, root / "covariance", .08)
+            self.assertEqual(run.call_count, 12)
+            self.assertIsNone(covariance["variants"]["nominal"]["mpc"]["impact_risk"])
+            self.assertEqual(covariance["variants"]["covariance"]["mpc"]["impact_risk"]["sigma_scale"], 2.5)
+            self.assertTrue(all(row["filtering"] == "hybrid" for row in covariance["results"].values()))
             with self.assertRaises(ValueError):
                 evaluation.compare_trajectory(config, root / "trajectory", .08)
 

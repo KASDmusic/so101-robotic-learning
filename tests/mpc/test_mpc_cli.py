@@ -63,6 +63,22 @@ class MPCCliTests(unittest.TestCase):
             analyzer.main(["trajectory-compare", "--config", "config.json", "--output", "study",
                            "--timing-report", "episode.json", "--timing-only"])
             self.assertTrue(compare.call_args.args[0].timing_only)
+        with patch.object(runner, "run") as run:
+            runner.main(["run", "--vision-filter", "hybrid", "--vision-cameras", "overview_cam", "overview_cam_2",
+                         "--hybrid-config", "hybrid.json"])
+            self.assertEqual(run.call_args.args[0].hybrid_config, Path("hybrid.json"))
+        with patch.object(analyzer, "hybrid_compare") as compare:
+            analyzer.main(["hybrid-compare", "--config", "config.json", "--output", "study"])
+            self.assertEqual(compare.call_args.args[0].seconds, 10.)
+        with patch.object(analyzer, "covariance_compare") as compare:
+            analyzer.main(["covariance-compare", "--config", "config.json", "--output", "study",
+                           "--risk-config", "risk.json", "--hybrid-config", "hybrid.json",
+                           "--timing-report", "episode.json", "--timing-only"])
+            args = compare.call_args.args[0]
+            self.assertEqual(args.risk_config, Path("risk.json"))
+            self.assertEqual(args.hybrid_config, Path("hybrid.json"))
+            self.assertTrue(args.timing_only)
+            self.assertEqual(args.seconds, 10.)
 
     def test_single_episode_search_keeps_configuration_count_and_seed(self):
         script = load_script("optimize_mpc")
@@ -78,6 +94,14 @@ class MPCCliTests(unittest.TestCase):
             args = search.call_args.args[0]
             self.assertEqual(args.trials, 12)
             self.assertEqual(args.benchmark_seed, 84)
+        with patch.object(script, "covariance") as search:
+            script.main(["covariance", "--config", "config.json", "--output", "study",
+                         "--trials", "16", "--hybrid-config", "hybrid.json"])
+            args = search.call_args.args[0]
+            self.assertEqual(args.trials, 16)
+            self.assertEqual(args.top, 2)
+            self.assertEqual(args.benchmark_seconds, 10.)
+            self.assertEqual(args.hybrid_config, Path("hybrid.json"))
 
     def test_repeated_search_keeps_phase_selection(self):
         script = load_script("optimize_mpc")

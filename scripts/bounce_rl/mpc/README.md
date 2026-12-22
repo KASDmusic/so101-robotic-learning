@@ -9,7 +9,7 @@ MPC tools are grouped into three scripts:
 |---|---|
 | `run_mpc.py` | `run` to control the robot, `replay` to render a saved report as a GIF |
 | `optimize_mpc.py` | `single` for one episode per configuration, `multi` for search with repeated validation |
-| `analyze_mpc.py` | `summary` for the report after validation, `timing` for decision timings |
+| `analyze_mpc.py` | `summary`, `timing`, `benchmark`, `vision-compare` and `robust-compare` |
 
 Add `--help` after a script or subcommand to display its options.
 
@@ -20,6 +20,9 @@ python scripts/bounce_rl/mpc/run_mpc.py run
 ```
 
 The MuJoCo viewer opens. The script stops at the first episode termination.
+The unused policy camera is disabled by default, while the viewer and GIF camera
+remain available. `--observation-camera` restores policy-camera rendering for
+comparisons. `--verbose-steps` enables per-decision console diagnostics.
 Asynchronous mode is the default: after an initial calculation while the robot
 is stationary, the arm executes timestamped commands from a buffer while a separate
 process prepares the next one. The simulation targets one decision every 40 ms
@@ -52,6 +55,32 @@ The report contains bounces validated by `BounceTracker`, planning times,
 initial waiting time, plan switches and buffer exhaustion events.
 It also includes ball positions and velocities, paddle pose and motor targets
 at each decision to help analyze missed impacts.
+
+For two synchronized camera views with RGB ball outlines, prediction markers
+and animated prediction-error curves:
+
+```bash
+python scripts/bounce_rl/mpc/run_mpc.py replay --tracking --report runs/trajectory_optimization/visualization_10s/report.json --gif reports/trajectory_optimization/visualization_10s/dual_camera.gif --width 640 --height 360
+```
+
+The saved report must contain two cameras and an observation per decision. The
+replay executes the recorded commands without replanning and verifies robot/ball
+positions, observation timestamps and bounce count against the original episode.
+Outlines are detected again from RGB at GIF resolution. They are visual annotations,
+not replacements for the original Full HD control measurements.
+
+The magenta marker predicts the current position from the previous estimated
+position/velocity and gravity, before consuming the current measurement. Errors
+compare that prediction and the corrected estimate separately against simulator
+truth in 3D. This is a one-observation-ahead ballistic prediction, not the entire
+MPC rollout or the predicted interception point. The first frame has no prediction.
+Truth is used only for offline diagnostics. The 2 mm reset threshold concerns
+prediction-versus-camera innovation, not prediction-versus-truth error.
+
+Output includes the GIF, a static `.error.png`, the `.errors.csv` time series,
+a `.preview.png` and a `.json` replay verification. Frames occur at camera/control
+observation times, just before each step. No synthetic terminal measurement is
+added after failure. The GIF shows simulated time, excluding calculation waits.
 
 A dedicated TPE search measures full-duration survival, then checks finalists
 with separate seeds and explores their limits. Episodes run sequentially to
@@ -105,5 +134,194 @@ Explore results in the [MPC PCA notebook](../../../notebooks/bounce_rl/notebook_
 component loadings and decision timings. The notebook is self-contained and does
 not import the control package. Figure and coordinate exports are optional
 and controlled by `export_results`.
+
+## Benchmarking planner changes
+
+Archive the reference `mpc.py` and `async_mpc.py` together before changing the planner.
+Use a saved six-second episode report containing motor targets and planning configuration:
+
+```bash
+python scripts/bounce_rl/mpc/analyze_mpc.py benchmark --report runs/mpc_search/2026-12-18_large_single/episodes/0adfb76a66714d58/report.json --baseline runs/mpc_speed_benchmark/baseline/mpc.py --output runs/mpc_speed_benchmark/comparison.json --samples 24 --repeats 5 --execution --episodes
+```
+
+The planner benchmark reconstructs recorded states and interleaves alternatives
+with identical states, warmstarts, initial guesses and random seeds. It reports
+median and 95th-percentile latency, checks plan equivalence, and compares cost
+vectorization, interpolation, reusable buffers, 1/2/4 threads and 16/24/32 candidates.
+Warmup, rendering and process startup are excluded from planner timing.
+
+`--execution` separately replays the same commands with and without observation
+rendering and flushed file logging, checking that physics and bounce counts match.
+`--episodes` runs one asynchronous episode per alternative and records survival,
+bounces, real-time factor, late plans and buffer exhaustion. This single episode
+does not estimate reliability. All alternatives run sequentially.
+
+## Camera-driven closed-loop comparison
+
+The runner can use the orange ball's estimated position and velocity from the
+external RGB camera instead of the true ball state:
+
+```bash
+python scripts/bounce_rl/mpc/run_mpc.py run --headless --start-ready --ball-position 0.38 0 0.7 --steps 150 --config runs/mpc_search/2026-12-18_large_single/episodes/0adfb76a66714d58/config.json --state-source vision --vision-filter raw --report runs/vision_episode/report.json
+```
+
+`--vision-width 1280 --vision-height 720` selects HD, the default. `--vision-filter`
+accepts `raw` (successive image-position differences) or `kalman` (causal ballistic
+filter). Unknown initial velocity uses a zero prior. Detections may be propagated
+ballistically for at most 120 ms before stopping with `vision_tracking_lost`.
+No exact-state fallback is used.
+
+Run the four sequential comparisons with the same configuration, seed and release:
+
+```bash
+python scripts/bounce_rl/mpc/analyze_mpc.py vision-compare --config runs/mpc_search/2026-12-18_large_single/episodes/0adfb76a66714d58/config.json --output runs/vision_mpc_comparison/new_comparison --seconds 6 --seed 42
+```
+
+Add `--width 1920 --height 1080` for Full HD instead of the default 1280 × 720.
+Resolution changes are recorded in the comparison metadata and forwarded to each
+camera-driven case. Use a new output directory for each comparison.
+
+For synchronized stereo triangulation, add the second fixed camera:
+
+```bash
+python scripts/bounce_rl/mpc/analyze_mpc.py vision-compare --config runs/mpc_search/2026-12-18_large_single/episodes/0adfb76a66714d58/config.json --output runs/vision_mpc_comparison/new_stereo --seconds 6 --seed 42 --width 1920 --height 1080 --cameras overview_cam overview_cam_2
+```
+
+The runner's equivalent option is `--vision-cameras overview_cam overview_cam_2`.
+Each camera supplies a detected RGB center. Calibrated projection matrices
+triangulate the position, with a 3-pixel reprojection consistency check. Both
+rendered images use the same simulation timestamp. This assumes synchronized
+and accurately calibrated cameras. The second camera is at `(1.1, 1.3, 0.95)` m,
+mirrored across Y from the first camera at `(1.1, -1.3, 0.95)` m.
+
+The cases are exact state without a camera, exact ball state with camera and
+estimation overhead (`oracle-camera`), raw vision and Kalman vision. The matched
+oracle and vision cases use private planner data with identical assumptions:
+exact robot joint feedback, known controls/calibration, unknown ball spin set to
+zero, and no imported simulator solver warmstarts. Only linear ball position and
+velocity supplied to the MPC differ. True ball state is read only for oracle
+inputs and diagnostic scoring, never by vision estimation.
+
+Results include actual survival, bounce streaks, estimation errors, camera costs,
+late plans, tracking losses and real-time factors. Each case runs once, which is
+not a reliability estimate. `--sync` uses synchronous planning to remove asynchronous
+handoff timing as a confounder, while retaining the same configuration.
+
+This is a simulation experiment, not full sim2real: images are noiseless snapshots
+at the current simulation time and physics pauses during rendering/processing.
+Slow real-time factors do not validate physical deadlines. Camera exposure,
+delivery latency and noisy motor feedback are not emulated.
+
+## Trajectory and interception parameter optimization
+
+```bash
+python scripts/bounce_rl/mpc/optimize_mpc.py trajectory --config runs/mpc_search/2026-12-18_large_single/episodes/0adfb76a66714d58/config.json --calibration-report runs/vision_mpc_comparison_stereo/sync/vision_raw/report.json --output runs/trajectory_optimization/search_001 --trials 12 --search-seconds 3 --benchmark-seconds 6 --seed 42 --benchmark-seed 84 --top 2
+```
+
+The calibration stage evaluates 42 causal estimator settings: history windows
+2, 3, 4, 6, 8 and 10, and reset thresholds from 2 to 40 mm. It ranks average
+velocity error plus 0.1 times its p95 plus a small position-error term. Recorded
+true state is used only for offline error scoring. Five estimator choices,
+including the previous defaults and distinct promising windows, enter live search.
+
+Sequential Optuna TPE trials vary estimator choice and interception position,
+normal and velocity weights. Trials use one asynchronous episode per unique
+configuration, two Full HD cameras, RGB-only ball estimation and no robust search.
+Survival is the objective, with streak and bounce count as tie breakers.
+Duplicate trials are pruned without running an additional episode.
+
+The selected configurations are frozen before benchmarking. They are compared
+against raw MPC and the previous trajectory defaults on a longer episode using
+a different candidate-generation seed. There is one benchmark episode per
+configuration. This is a separate-seed check, not a statistical reliability test
+or a test of different initial ball conditions. Selection must use search results,
+not the benchmark scores. A capped search episode can favor short-term solutions.
+
+The output contains `protocol.json`, `estimator_grid.json`, `study.sqlite3`,
+`cases.json`, `selected.json`, `results.json`, `progress.json`, source snapshots,
+and each episode's configuration, full report and log. Re-running the exact same
+command resumes the study and reuses completed episodes. It refuses to resume if
+the protocol or snapshotted source changed. Do not edit source during a search.
+
+Monitor from PowerShell without importing the training libraries:
+
+```powershell
+Get-Content runs/trajectory_optimization/search_001/progress.json
+```
+
+To use a selected configuration, pass the saved episode `config.json` to
+`run_mpc.py run`, together with `--vision-filter trajectory`, its recorded
+`--vision-history-window` and `--vision-reset-threshold` values. Camera estimator
+settings are recorded separately from the MPC JSON, so all three are required.
+
+## Trajectory estimation and interception comparison
+
+Run the nominal asynchronous planner with stereo history estimation:
+
+```bash
+python scripts/bounce_rl/mpc/run_mpc.py run --headless --start-ready --state-source vision --vision-filter trajectory --vision-cameras overview_cam overview_cam_2 --vision-width 1920 --vision-height 1080 --config path/to/config.json --report runs/history_episode.json
+```
+
+Set `mpc.rendezvous_weight=500.0` and `mpc.robust=null` in the configuration to
+enable the explicit interception cost. Its normal and velocity weights default
+to 10 and 1. Keep `rendezvous_weight=0` to test estimation alone.
+
+```bash
+python scripts/bounce_rl/mpc/analyze_mpc.py trajectory-compare --config runs/mpc_search/2026-12-18_large_single/episodes/0adfb76a66714d58/config.json --output runs/trajectory_mpc_comparison/new_closed_loop --seconds 6 --seed 42
+```
+
+This compares raw estimation, history alone and history plus interception, with
+robust search disabled and unchanged CEM population, horizon and iterations.
+Every variant runs once with two Full HD cameras, and source snapshots are saved.
+Reports include measured errors, bounces, survival, worker and camera costs.
+
+For causal estimation accuracy on the same recorded raw stereo positions and
+interleaved worker timings (12 robot states, 3 rounds, fixed two-step prefix):
+
+```bash
+python scripts/bounce_rl/mpc/analyze_mpc.py trajectory-compare --config runs/mpc_search/2026-12-18_large_single/episodes/0adfb76a66714d58/config.json --output runs/trajectory_mpc_comparison/new_timing --timing-only --timing-report runs/vision_mpc_comparison_stereo/sync/vision_raw/report.json --samples 12 --repeats 3
+```
+
+Worker timing excludes camera rendering, startup and IPC. Ground truth in the
+recorded report is used only for error scoring and reconstructing ideal robot
+feedback, then ball inputs are replaced with camera estimates. Asynchronous
+handoffs depend on computation timing and ideal simulation cameras pause physics.
+
+## Robust search comparison
+
+Compare nominal, robust and equal-rollout-budget nominal search, using asynchronous
+control, two Full HD cameras and raw stereo estimates throughout:
+
+```bash
+python scripts/bounce_rl/mpc/analyze_mpc.py robust-compare --config runs/mpc_search/2026-12-18_large_single/episodes/0adfb76a66714d58/config.json --output runs/robust_mpc_comparison/new_comparison --seconds 6 --seed 42
+```
+
+The comparison runs one episode per variant sequentially and saves each configuration,
+raw report, log and source snapshot. It measures valid bounces, streaks, survival,
+replanning/worker latency, lead times, late plans and buffer exhaustion. A larger
+nominal population matches the robust variant's trajectory count at both bootstrap
+and replanning, which does not guarantee identical wall time.
+
+`--robust-config path/to/settings.json` overrides the
+[robust search settings](../../../src/so101_robotic_learning/bounce_rl/mpc/README.md#optional-robust-sequence-optimization).
+The file contains only the robust settings object, not the full MPC configuration.
+Default scales are initial stress assumptions and have no robustness guarantee.
+The normal runner remains nominal unless its JSON `mpc.robust` setting is supplied.
+By default `shortlist=null`, so all sequences are scored robustly in every CEM
+generation (`robust_population` in reports). Set `shortlist=8` explicitly to
+reproduce the previous two-stage comparison (`robust_two_stage`). Historical
+measurements of the two-stage mode do not describe the new full-population mode.
+
+For interleaved worker timing on identical stereo-estimated states, without rendering:
+
+```bash
+python scripts/bounce_rl/mpc/analyze_mpc.py robust-compare --config runs/mpc_search/2026-12-18_large_single/episodes/0adfb76a66714d58/config.json --output runs/robust_mpc_comparison/new_timing --timing-only --timing-report runs/vision_mpc_comparison_stereo/sync/vision_raw/report.json --samples 12 --repeats 3
+```
+
+This benchmark reconstructs robot feedback, replaces the ball with saved vision
+estimates and forecasts the same two-step committed prefix for every alternative.
+Warmup, rendering, process startup, IPC and sleeps are excluded. Supplying
+`--reference-planner path/to/archived/mpc.py` also checks that disabled robust search
+preserves the prior nominal planner's commands and costs.
 
 [Back to scripts](../README.md)

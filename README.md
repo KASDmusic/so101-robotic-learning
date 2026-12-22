@@ -12,6 +12,12 @@ The controller simulates candidate movement sequences and selects the one that b
 <img src="img/mpc.gif" width="640" alt="SO101 juggling with MPC control, seen from the external camera">
 </div>
 
+Camera-based MPC with synchronized ball tracking and prediction-error curves from two cameras.
+
+<div align="center">
+<img src="img/mpc_tracking.gif" width="960" alt="Two synchronized camera views with ball detection contours, predicted positions and dynamic prediction-error curves">
+</div>
+
 ### Machine learning control
 
 A policy learns to control the arm through repeated trials in simulation. PPO and SAC use observations and rewards to improve its movements and extend bounce streaks.

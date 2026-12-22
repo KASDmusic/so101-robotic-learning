@@ -26,6 +26,18 @@ SO101_NOMINAL = {
 
 
 def configure_run(parser):
+    parser.add_argument("--state-source", choices=("mujoco", "oracle-camera", "vision"), default="mujoco",
+                        help="Exact state, camera-matched exact-ball control, or RGB-only estimated ball state.")
+    parser.add_argument("--vision-filter", choices=("raw", "kalman", "trajectory"), default="raw")
+    parser.add_argument("--vision-history-window", type=int, default=6)
+    parser.add_argument("--vision-reset-threshold", type=float, default=.008,
+                        help="Ballistic prediction residual that resets history, in meters.")
+    parser.add_argument("--vision-width", type=int, default=1280)
+    parser.add_argument("--vision-height", type=int, default=720)
+    parser.add_argument("--vision-cameras", nargs="+", default=["overview_cam"],
+                        help="One camera for apparent-size depth, or two cameras for stereo triangulation.")
+    parser.add_argument("--observation-camera", action="store_true", help="Render the unused policy camera for timing comparisons.")
+    parser.add_argument("--verbose-steps", action="store_true", help="Print diagnostics at every decision.")
     parser.add_argument("--xml", type=Path, default=ROOT / "assets/mjcf/so101_new_calib copy.xml")
     parser.add_argument("--headless", action="store_true", help="Run without the native viewer.")
     parser.add_argument("--sync", action="store_true", help="Use the original blocking MPC for comparison.")
@@ -64,6 +76,10 @@ def run(args, parser):
         parser.error("Invalid config objects. seed and nominal_targets are set by the script.")
     if args.steps < 1 or not np.isfinite(args.gravity) or args.gravity <= 0:
         parser.error("--steps and --gravity must be positive.")
+    if args.vision_width < 1 or args.vision_height < 1:
+        parser.error("Vision image dimensions must be positive.")
+    if len(args.vision_cameras) not in (1, 2) or len(set(args.vision_cameras)) != len(args.vision_cameras):
+        parser.error("Choose one or two distinct vision cameras.")
     if args.ball_position is not None and not np.isfinite(args.ball_position).all():
         parser.error("--ball-position must be finite.")
     if args.planning_lead is not None and (not np.isfinite(args.planning_lead) or args.planning_lead <= 0):
@@ -71,11 +87,13 @@ def run(args, parser):
 
     env = None
     controller = None
+    sensor = None
     try:
         env = BounceEnv(str(args.xml.resolve()), render_mode=None if args.headless else "human",
                         frame_skip=20, max_episode_steps=args.steps, render_profile="train_fast",
                         video_camera_name="overview_cam", video_width=480, video_height=320,
-                        record_video=args.gif is not None, log_step_timing=False)
+                        record_video=args.gif is not None, log_step_timing=False,
+                        render_observation_camera=args.observation_camera)
         env.reset(seed=args.seed)
         env.model.opt.gravity[:] = (0, 0, -args.gravity)
         names = [env.model.actuator(i).name for i in range(env.model.nu)]
@@ -109,6 +127,46 @@ def run(args, parser):
         config_values.setdefault("elites", max(2, min(8, config_values["population"] // 4)))
         config_values.setdefault("knots", min(4, config_values["horizon"]))
         config = MPCConfig(**config_values, seed=args.seed, nominal_targets=nominal)
+        ball_joint = env.model.body_jntadr[env.bounce_tracker.ball_body]
+        ball_dof = int(env.model.jnt_dofadr[ball_joint])
+        perception_records = []
+        last_estimate = None
+        initial_vision_seconds = 0.
+        if args.state_source != "mujoco":
+            from so101_robotic_learning.bounce_rl.perception.monocular import (
+                ExternalBallSensor, EstimatedBallState, TrackingLostError,
+            )
+            vision_started = time.perf_counter()
+            if len(args.vision_cameras) == 1:
+                sensor = ExternalBallSensor(env.model, env.data, camera_name=args.vision_cameras[0],
+                                            width=args.vision_width, height=args.vision_height,
+                                            method=args.vision_filter, history_window=args.vision_history_window,
+                                            reset_threshold=args.vision_reset_threshold)
+            else:
+                from so101_robotic_learning.bounce_rl.perception.stereo import StereoBallSensor
+                sensor = StereoBallSensor(env.model, env.data, camera_names=args.vision_cameras,
+                                          width=args.vision_width, height=args.vision_height,
+                                          method=args.vision_filter, history_window=args.vision_history_window,
+                                          reset_threshold=args.vision_reset_threshold)
+            bridge = EstimatedBallState(env.model, ball_joint)
+            last_estimate = sensor.capture(env.data)
+            initial_vision_seconds = time.perf_counter() - vision_started
+
+        def planner_state():
+            nonlocal last_estimate
+            if sensor is None:
+                return env.data
+            last_estimate = sensor.capture(env.data)
+            if args.state_source == "vision":
+                # The only ball inputs here come from RGB estimation.
+                position, velocity = last_estimate.position, last_estimate.velocity
+            else:
+                # Explicit oracle control, with the SAME rendering/estimation
+                # overhead and private-state sanitization as the vision mode.
+                position = env.data.geom_xpos[env.bounce_tracker.ball]
+                velocity = env.data.qvel[ball_dof:ball_dof + 3]
+            return bridge.update(env.data, position, velocity, float(env.data.time))
+
         bootstrap_seconds = 0.
         if args.sync:
             controller = ShootingMPC(env.model, env.frame_skip, config, env.bounce_tracker.config)
@@ -119,17 +177,43 @@ def run(args, parser):
             controller = AsyncMPC(env.model, env.frame_skip, config, env.bounce_tracker.config, **async_values)
             print("Preparing the first MPC buffer (simulation paused)...", flush=True)
             bootstrap_started = time.perf_counter()
-            controller.reset(env.data)
+            controller.reset(planner_state())
             bootstrap_seconds = time.perf_counter() - bootstrap_started
             print("Buffer ready. Physics and planning now run concurrently.", flush=True)
         records, frames = [], []
         started = time.perf_counter()
         sim_started = float(env.data.time)
-        info = {}
+        info = {"task_metrics": env._task_metrics()}
+        stop_reason = None
         for step in range(args.steps):
             if env.viewer is not None and not env.viewer.is_running():
                 break
-            action, plan = controller.action(env.data)
+            loop_started = time.perf_counter()
+            try:
+                planning_data = planner_state()
+            except RuntimeError as error:
+                if sensor is None or not isinstance(error, TrackingLostError):
+                    raise
+                stop_reason = "vision_tracking_lost"
+                break
+            if last_estimate is not None:
+                # Ground truth below is DIAGNOSTIC ONLY, after the estimated
+                # planner state has been built. It never updates the tracker.
+                true_position = env.data.geom_xpos[env.bounce_tracker.ball].copy()
+                true_velocity = env.data.qvel[ball_dof:ball_dof + 3].copy()
+                perception_records.append(dict(
+                    time_s=last_estimate.time_s, measured=last_estimate.measured,
+                    age_s=last_estimate.age_s,
+                    trajectory_diagnostics={key: last_estimate.detection[key]
+                        for key in ("history_samples", "trajectory_reset", "resets")
+                        if last_estimate.detection is not None and key in last_estimate.detection},
+                    estimate_position_m=last_estimate.position.tolist(),
+                    estimate_velocity_m_s=last_estimate.velocity.tolist(),
+                    true_position_m=true_position.tolist(), true_velocity_m_s=true_velocity.tolist(),
+                    position_error_m=float(np.linalg.norm(last_estimate.position - true_position)),
+                    velocity_error_m_s=float(np.linalg.norm(last_estimate.velocity - true_velocity)),
+                    capture_seconds=last_estimate.capture_seconds if step else 0.))
+            action, plan = controller.action(planning_data)
             _, reward, terminated, truncated, info = env.step(action)
             record = {"step": step, "sim_time_s": float(env.data.time), "reward": float(reward), **plan}
             ball_joint = env.model.body_jntadr[env.bounce_tracker.ball_body]
@@ -144,11 +228,12 @@ def run(args, parser):
             )
             records.append(record)
             frames.extend((frame, plan["planning_seconds"]) for frame in env.pop_render_frames())
-            print(f"step={step} sim={env.data.time:.3f}s plan={plan['planning_seconds'] * 1000:.1f}ms "
-                  f"buffer={plan.get('buffer_remaining_steps', '-')} "
-                  f"exhausted={plan.get('buffer_exhausted', False)} "
-                  f"bounces={info['task_metrics']['valid_bounces']}",
-                  flush=True)
+            if args.verbose_steps:
+                print(f"step={step} sim={env.data.time:.3f}s plan={plan['planning_seconds'] * 1000:.1f}ms "
+                      f"buffer={plan.get('buffer_remaining_steps', '-')} "
+                      f"exhausted={plan.get('buffer_exhausted', False)} "
+                      f"bounces={info['task_metrics']['valid_bounces']}", flush=True)
+            record["execution_seconds"] = time.perf_counter() - loop_started
             if terminated or truncated:
                 break
             if not args.sync:
@@ -159,6 +244,18 @@ def run(args, parser):
         plans = records if args.sync else controller.plan_records
         times = [r["planning_seconds"] for r in plans]
         report = {"created_at": datetime.now().isoformat(), "config": asdict(config),
+                  "state_source": args.state_source, "vision_filter": args.vision_filter,
+                  "vision_history_window": args.vision_history_window,
+                  "vision_reset_threshold_m": args.vision_reset_threshold,
+                  "vision_resolution": [args.vision_width, args.vision_height] if sensor else None,
+                  "vision_cameras": args.vision_cameras if sensor else None,
+                  "vision_setup_seconds": initial_vision_seconds, "stop_reason": stop_reason,
+                  "perception_records": perception_records,
+                  "state_assumptions": ("Exact simulated state" if sensor is None else
+                      "Exact robot joint feedback and camera calibration. Unknown ball spin set to zero. "
+                      "No simulator ball warmstarts. Vision bootstrap velocity prior is zero. "
+                      "Images are ideal, captured at current simulation time; no sensor latency is emulated."),
+                  "observation_camera": args.observation_camera, "verbose_steps": args.verbose_steps,
                   "bounce_config": asdict(env.bounce_tracker.config),
                   "control_mode": "synchronous" if args.sync else "asynchronous",
                   "replan_config": None if args.sync else asdict(controller.replan_config),
@@ -193,6 +290,8 @@ def run(args, parser):
     finally:
         if controller is not None:
             controller.close()
+        if sensor is not None:
+            sensor.close()
         if env is not None:
             env.close()
 
@@ -208,6 +307,7 @@ def action_from_targets(targets, ranges):
 
 
 def configure_replay(parser):
+    parser.add_argument("--tracking", action="store_true", help="Two-camera RGB contours, prediction overlay and error plots.")
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--gif", type=Path, required=True)
     parser.add_argument("--camera", default="overview_cam")
@@ -219,6 +319,10 @@ def configure_replay(parser):
 def replay(args, parser):
     if args.width < 1 or args.height < 1 or not np.isfinite(args.slowdown) or args.slowdown <= 0:
         parser.error("Require positive image dimensions and slowdown.")
+    if args.tracking:
+        from so101_robotic_learning.bounce_rl.mpc.tracking_visualization import replay as tracking_replay
+        tracking_replay(args.report, args.gif, args.width, args.height, args.slowdown)
+        return
     report = json.loads(args.report.read_text(encoding="utf-8"))
     records = report["steps"]
     if not records or any("motor_targets_rad" not in row for row in records):

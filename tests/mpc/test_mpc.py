@@ -1,5 +1,6 @@
 """MPC plans on private MuJoCo data and returns bounded real motor actions."""
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 import mujoco
@@ -15,6 +16,40 @@ XML = ROOT / "assets/mjcf/so101_new_calib copy.xml"
 
 
 class MPCTests(unittest.TestCase):
+    def test_vectorized_interpolation_matches_numpy_at_knots_and_between_them(self):
+        model, data, controller = self.make_controller()
+        try:
+            rng = np.random.default_rng(42)
+            for horizon, count in ((4, 2), (8, 4), (15, 4), (8, 8)):
+                controller.config = replace(controller.config, horizon=horizon, knots=count)
+                knots = np.linspace(0, horizon - 1, count).astype(int)
+                samples = rng.normal(size=(11, count, model.nu))
+                expected = np.empty((11, horizon, model.nu))
+                for i in range(11):
+                    for j in range(model.nu):
+                        expected[i, :, j] = np.interp(np.arange(horizon), knots, samples[i, :, j])
+                np.testing.assert_array_equal(controller._commands(samples, knots), expected)
+        finally:
+            controller.close()
+
+    def test_reused_rollout_buffers_match_fresh_outputs_after_command_changes(self):
+        model, data, controller = self.make_controller()
+        try:
+            state = np.empty(mujoco.mj_stateSize(model, mujoco.mjtState.mjSTATE_FULLPHYSICS))
+            mujoco.mj_getState(model, data, state, mujoco.mjtState.mjSTATE_FULLPHYSICS)
+            original = state.copy()
+            for population, offset in ((8, 0.), (8, .03), (12, -.02), (8, .01)):
+                commands = np.tile(data.ctrl + offset, (population, controller.config.horizon, 1))
+                expected, _ = controller.engine.rollout(
+                    model, controller.worker_data, state[None],
+                    np.repeat(commands, controller.frame_skip, axis=1),
+                    initial_warmstart=data.qacc_warmstart[None])
+                actual = controller._rollout(data, state, commands)
+                np.testing.assert_array_equal(actual, expected)
+                np.testing.assert_array_equal(state, original)
+        finally:
+            controller.close()
+
     def test_invalid_settings_are_rejected(self):
         for kwargs in ({"population": 1}, {"elites": 1}, {"iterations": 0}, {"knots": 1},
                        {"target_height": .1}, {"target_xy": (0, float("nan"))},

@@ -84,9 +84,11 @@ class BounceEnv(gym.Env):
         gravity_curriculum: GravityCurriculum | GravityCurriculumConfig | None = None,
         curriculum_training: bool = True,
         log_step_timing: bool = True,
+        render_observation_camera: bool = True,
     ):
         super().__init__()
         self.log_step_timing = log_step_timing
+        self.render_observation_camera = bool(render_observation_camera)
         if isinstance(gravity_curriculum, GravityCurriculumConfig):
             gravity_curriculum = GravityCurriculum(gravity_curriculum)
         if gravity_curriculum is not None and not isinstance(gravity_curriculum, GravityCurriculum):
@@ -212,7 +214,8 @@ class BounceEnv(gym.Env):
         )
 
         # Renderer offscreen pour rgb_array / rgb_array_list / obs["image"]
-        self.renderer = self._create_renderer(width, height, self.render_profile)
+        self.renderer = (self._create_renderer(width, height, self.render_profile)
+                         if self.render_observation_camera else None)
         self.video_renderer = None
 
         # Viewer interactif pour human
@@ -319,7 +322,7 @@ class BounceEnv(gym.Env):
             return
         # Fast mode is called only at reset and decision boundaries. Repeated
         # render() calls at the same simulation time reuse the observation.
-        if not fast or self._last_observation_time != self.data.time:
+        if self.render_observation_camera and (not fast or self._last_observation_time != self.data.time):
             self.renderer.update_scene(self.data, camera=self.camera_name)
             self._last_image = self.renderer.render().copy()
             self._last_observation_time = float(self.data.time)
@@ -329,7 +332,7 @@ class BounceEnv(gym.Env):
         # Observation pixels always come from camera_name. Render the external
         # view only when a visualization or recording is requested.
         if self._capture_this_episode and (self.record_video or self.render_mode in ("rgb_array", "rgb_array_list")):
-            if (self.video_camera_name == self.camera_name
+            if (self.render_observation_camera and self.video_camera_name == self.camera_name
                     and self.video_width == self.width and self.video_height == self.height
                     and self.render_profile == self.video_render_profile):
                 self._last_video_image = self._last_image.copy()

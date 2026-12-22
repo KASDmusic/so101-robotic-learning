@@ -1,7 +1,8 @@
 """Experimental shooting MPC for MuJoCo position-servo paddle environments.
 
-The planner uses privileged simulation state, never camera observations. It
-searches joint commands directly, without IK, on independent rollout data.
+The planner consumes physics state supplied by its caller, either exact or
+reconstructed from camera estimates. It never consumes RGB pixels directly.
+It searches joint commands without IK on independent rollout data.
 """
 from dataclasses import dataclass
 from time import perf_counter
@@ -11,6 +12,8 @@ from mujoco import rollout
 import numpy as np
 
 from ..env.bounce_events import BounceConfig
+from .robust import RobustSearch, RobustSearchConfig, rollout_failures
+from . import interception
 
 
 @dataclass(frozen=True)
@@ -33,8 +36,19 @@ class MPCConfig:
     lateral_velocity_weight: float = 8.
     return_weight: float = 15.
     interception_weight: float = 750.
+    robust: RobustSearchConfig | dict | None = None
+    rendezvous_weight: float = 0.  # Explicit ballistic interception, opt-in.
+    rendezvous_normal_weight: float = 10.
+    rendezvous_velocity_weight: float = 1.
 
     def __post_init__(self):
+        for key in ("rendezvous_weight", "rendezvous_normal_weight", "rendezvous_velocity_weight"):
+            if not np.isfinite(getattr(self, key)) or getattr(self, key) < 0:
+                raise ValueError(f"{key} must be finite and nonnegative")
+        if isinstance(self.robust, dict):
+            object.__setattr__(self, "robust", RobustSearchConfig(**self.robust))
+        if self.robust is not None and not isinstance(self.robust, RobustSearchConfig):
+            raise TypeError("robust must be RobustSearchConfig, a mapping or None")
         for key in ("horizon", "population", "iterations", "elites", "knots", "threads"):
             if type(getattr(self, key)) is not int or getattr(self, key) < 1:
                 raise ValueError(f"{key} must be a positive integer.")
@@ -55,6 +69,13 @@ class MPCConfig:
             values = np.asarray(self.nominal_targets, dtype=float)
             if values.ndim != 1 or not np.isfinite(values).all():
                 raise ValueError("nominal_targets must be a finite vector.")
+
+    @property
+    def rollouts_per_iteration(self):
+        extra = 0 if self.robust is None else (
+            self.population if self.robust.shortlist is None else min(self.population, self.robust.shortlist)
+        ) * (self.robust.scenarios - 1)
+        return self.population + extra
 
 
 class ShootingMPC:
@@ -109,6 +130,9 @@ class ShootingMPC:
         self.rng = np.random.default_rng(self.config.seed)
         self.mean = None
         self.closed = False
+        self._interpolation = {}
+        self._rollout_buffers = {}
+        self.robust_search = RobustSearch(model, self.ball_qpos, self.ball_dof, frame_skip, self.config.seed)
 
     def _id(self, kind, name):
         index = mujoco.mj_name2id(self.model, kind, name)
@@ -133,49 +157,92 @@ class ShootingMPC:
         return targets
 
     def _cost(self, states, controls):
+        """Score all candidates together, retaining exact MuJoCo kinematics."""
         cfg = self.config
-        n = len(states)
-        costs = np.zeros(n)
-        g = max(1e-6, -float(self.model.opt.gravity[2]))
-        for sample in range(n):
-            trajectory = states[sample, self.frame_skip - 1::self.frame_skip]
-            ball = trajectory[:, 1 + self.ball_qpos:4 + self.ball_qpos]
-            velocity = trajectory[:, 1 + self.model.nq + self.ball_dof:4 + self.model.nq + self.ball_dof]
-            paddle = np.empty_like(ball)
-            normal = np.empty_like(ball)
-            for step, state in enumerate(trajectory):
+        trajectory = states[:, self.frame_skip - 1::self.frame_skip]
+        ball = trajectory[:, :, 1 + self.ball_qpos:4 + self.ball_qpos]
+        velocity = trajectory[:, :, 1 + self.model.nq + self.ball_dof:4 + self.model.nq + self.ball_dof]
+        paddle = np.empty_like(ball)
+        normal = np.empty_like(ball)
+        # Only the small MuJoCo forward-kinematics calls remain sequential.
+        for sample in range(len(trajectory)):
+            for step, state in enumerate(trajectory[sample]):
                 self.scratch.qpos[:] = state[1:1 + self.model.nq]
                 mujoco.mj_kinematics(self.model, self.scratch)
-                paddle[step] = self.scratch.site_xpos[self.site]
-                normal[step] = self.scratch.site_xmat[self.site].reshape(3, 3)[:, 2]
-            gap = ball[:, 2] - paddle[:, 2] - self.radius
-            proximity = np.exp(-np.maximum(gap, 0) / .20)
-            xy_error = np.sum((paddle[:, :2] - ball[:, :2]) ** 2, axis=1)
-            # Dense interception/face-up shaping makes initially missed impacts
-            # searchable. The predicted post-impact trajectory supplies the task cost.
-            costs[sample] += np.mean(cfg.interception_weight * proximity * xy_error + cfg.upright_weight * (1 - normal[:, 2])
-                                     + 5 * (paddle[:, 2] - cfg.paddle_height) ** 2)
-            costs[sample] += cfg.lateral_velocity_weight * np.mean(np.sum(velocity[:, :2] ** 2, axis=1))
-            costs[sample] += 8 * np.mean(np.sum((ball[:, :2] - cfg.target_xy) ** 2, axis=1))
-            below = ball[:, 2] < paddle[:, 2] - self.radius
-            costs[sample] += 15 * np.mean(below) + 60 * np.mean(ball[:, 2] < self.bounce_config.fall_height)
-            costs[sample] += 60 * np.mean(paddle[:, 2] < .1)
-            upward = velocity[:, 2] > .1
-            if np.any(upward):
-                apex = ball[upward, 2] + velocity[upward, 2] ** 2 / (2 * g)
-                peak_xy = ball[upward, :2] + velocity[upward, :2] * (velocity[upward, 2] / g)[:, None]
-                costs[sample] += 8 * np.mean((apex - cfg.target_height) ** 2)
-                costs[sample] += cfg.return_weight * np.mean(np.sum((peak_xy - cfg.target_xy) ** 2, axis=1))
-                costs[sample] -= 3 * np.mean(upward)
-            costs[sample] += .02 * np.mean(np.diff(controls[sample], axis=0) ** 2)
+                paddle[sample, step] = self.scratch.site_xpos[self.site]
+                normal[sample, step] = self.scratch.site_xmat[self.site].reshape(3, 3)[:, 2]
+        gap = ball[:, :, 2] - paddle[:, :, 2] - self.radius
+        proximity = np.exp(-np.maximum(gap, 0) / .20)
+        xy_error = np.sum((paddle[:, :, :2] - ball[:, :, :2]) ** 2, axis=2)
+        costs = np.mean(cfg.interception_weight * proximity * xy_error
+                        + cfg.upright_weight * (1 - normal[:, :, 2])
+                        + 5 * (paddle[:, :, 2] - cfg.paddle_height) ** 2, axis=1)
+        costs += cfg.lateral_velocity_weight * np.mean(np.sum(velocity[:, :, :2] ** 2, axis=2), axis=1)
+        costs += 8 * np.mean(np.sum((ball[:, :, :2] - cfg.target_xy) ** 2, axis=2), axis=1)
+        costs += 15 * np.mean(ball[:, :, 2] < paddle[:, :, 2] - self.radius, axis=1)
+        costs += 60 * np.mean(ball[:, :, 2] < self.bounce_config.fall_height, axis=1)
+        costs += 60 * np.mean(paddle[:, :, 2] < .1, axis=1)
+        upward = velocity[:, :, 2] > .1
+        count = np.maximum(1, np.sum(upward, axis=1))
+        g = max(1e-6, -float(self.model.opt.gravity[2]))
+        apex = ball[:, :, 2] + velocity[:, :, 2] ** 2 / (2 * g)
+        peak_xy = ball[:, :, :2] + velocity[:, :, :2] * (velocity[:, :, 2] / g)[:, :, None]
+        costs += 8 * np.sum(np.where(upward, (apex - cfg.target_height) ** 2, 0), axis=1) / count
+        costs += cfg.return_weight * np.sum(
+            np.where(upward, np.sum((peak_xy - cfg.target_xy) ** 2, axis=2), 0), axis=1) / count
+        costs -= 3 * np.mean(upward, axis=1)
+        costs += .02 * np.mean(np.diff(controls, axis=1) ** 2, axis=(1, 2))
+        if cfg.rendezvous_weight and getattr(self, "rendezvous", None) is not None:
+            costs += interception.cost(paddle, normal, self.initial_paddle, self.initial_normal,
+                                       self.dt, self.rendezvous, cfg)
         return np.nan_to_num(costs, nan=1e12, posinf=1e12, neginf=1e12)
 
-    def plan(self, data, initial_guess=None):
+    def _commands(self, samples, knots):
+        """Match np.interp without a Python call per candidate and actuator."""
+        key = (self.config.horizon, tuple(knots))
+        if key not in self._interpolation:
+            steps = np.arange(self.config.horizon)
+            left = np.searchsorted(knots, steps, side="right") - 1
+            right = np.minimum(left + 1, len(knots) - 1)
+            span = np.maximum(1, knots[right] - knots[left])
+            self._interpolation[key] = left, right, span, steps - knots[left]
+        left, right, span, offset = self._interpolation[key]
+        start = samples[:, left]
+        return start + ((samples[:, right] - start) / span[None, :, None]) * offset[None, :, None]
+
+    def _rollout(self, data, initial, commands, warmstarts=None):
+        """Reuse output and expanded-control storage across planning calls."""
+        key = (len(commands), commands.shape[1], self.frame_skip)
+        if key not in self._rollout_buffers:
+            n, horizon, skip = key
+            self._rollout_buffers[key] = (
+                np.empty((n, horizon * skip, self.model.nu)),
+                np.empty((n, horizon * skip, np.asarray(initial).shape[-1])),
+                np.empty((n, horizon * skip, self.model.nsensordata)),
+            )
+        expanded, states, sensors = self._rollout_buffers[key]
+        expanded.reshape(len(commands), commands.shape[1], self.frame_skip, self.model.nu)[:] = commands[:, :, None, :]
+        return self.engine.rollout(self.model, self.worker_data, np.atleast_2d(initial), expanded,
+                                   initial_warmstart=data.qacc_warmstart[None] if warmstarts is None else warmstarts,
+                                   state=states, sensordata=sensors)[0]
+
+    def plan(self, data, initial_guess=None, uncertainty=None):
         """Return the full motor-target sequence, without changing live data."""
         if self.closed:
             raise RuntimeError("MPC is closed.")
         cfg = self.config
         start = perf_counter()
+        self.rendezvous = None
+        if cfg.rendezvous_weight:
+            # data is already forecast to the asynchronous handoff by the worker.
+            self.rendezvous = interception.reference(
+                data.qpos[self.ball_qpos:self.ball_qpos + 3],
+                data.qvel[self.ball_dof:self.ball_dof + 3], self.model.opt.gravity,
+                cfg.paddle_height, self.radius, cfg.target_height, cfg.target_xy)
+            self.initial_paddle = data.site_xpos[self.site].copy()
+            self.initial_normal = data.site_xmat[self.site].reshape(3, 3)[:, 2].copy()
+        if cfg.robust is not None and uncertainty is None:
+            uncertainty = self.robust_search.prepare(data, cfg.robust)
         initial = np.zeros(mujoco.mj_stateSize(self.model, mujoco.mjtState.mjSTATE_FULLPHYSICS))
         mujoco.mj_getState(self.model, data, initial, mujoco.mjtState.mjSTATE_FULLPHYSICS)
         if initial_guess is not None:
@@ -192,34 +259,49 @@ class ShootingMPC:
         best_cost = np.inf
         best = self.mean.copy()
         candidates_run = 0
+        nominal_candidates_run = 0
+        scenario_candidates_run = 0
+        selected_diagnostics = {}
         for _ in range(cfg.iterations):
             samples = self.rng.normal(mean, std, (cfg.population, cfg.knots, self.model.nu))
-            commands = np.empty((cfg.population, cfg.horizon, self.model.nu))
-            for actuator in range(self.model.nu):
-                for sample in range(cfg.population):
-                    commands[sample, :, actuator] = np.interp(np.arange(cfg.horizon), knots, samples[sample, :, actuator])
+            commands = self._commands(samples, knots)
             commands = self._bounded(commands, data.ctrl)
             commands[0] = self._bounded(best[None].copy(), data.ctrl)[0]
-            expanded = np.repeat(commands, self.frame_skip, axis=1)
             # Rollouts use separate MjData, never data. No camera rendering here.
-            states, _ = self.engine.rollout(self.model, self.worker_data, initial[None], expanded,
-                                           initial_warmstart=data.qacc_warmstart[None])
+            states = self._rollout(data, initial, commands)
             costs = self._cost(states, commands)
-            diverged = ~np.isfinite(states).all(axis=(1, 2)) | np.any(np.diff(states[:, :, 0], axis=1) <= 0, axis=1)
+            diverged, failures = rollout_failures(states, self.ball_qpos, self.bounce_config.fall_height)
             costs[diverged] = 1e12
-            elites = np.argsort(costs)[:cfg.elites]
-            if costs[elites[0]] < best_cost:
-                best_cost = float(costs[elites[0]])
-                best = commands[elites[0]].copy()
+            if cfg.robust is None:
+                elites = np.argsort(costs)[:cfg.elites]
+                winner, winning_cost = elites[0], float(costs[elites[0]])
+                diagnostics = {}
+            else:
+                ranked, scores, diagnostics, extra = self.robust_search.score(
+                    self, data, commands, costs, failures, uncertainty)
+                scenario_candidates_run += extra
+                elite_count = cfg.elites if cfg.robust.shortlist is None else min(cfg.elites, max(2, len(ranked) // 2))
+                elites = ranked[:elite_count]
+                winner, winning_cost = ranked[0], float(scores[0])
+            if winning_cost < best_cost:
+                best_cost = winning_cost
+                best = commands[winner].copy()
+                selected_diagnostics = diagnostics
             mean = np.mean(commands[elites][:, knots], axis=0)
             std = np.maximum(np.std(commands[elites][:, knots], axis=0), cfg.min_std)
-            candidates_run += cfg.population
+            nominal_candidates_run += cfg.population
+        candidates_run = nominal_candidates_run + scenario_candidates_run
         self.mean = best.copy()
         elapsed = perf_counter() - start
         return best, {
             "planning_seconds": elapsed, "over_budget": elapsed > self.dt,
             "predicted_cost": best_cost, "candidates": candidates_run,
             "horizon_seconds": cfg.horizon * self.dt,
+            "nominal_candidates": nominal_candidates_run, "scenario_candidates": scenario_candidates_run,
+            "cost_mode": "nominal" if cfg.robust is None else "scenario_robust",
+            "rendezvous_time_s": None if self.rendezvous is None else self.rendezvous["time"],
+            "uncertainty_preparation_seconds": 0. if uncertainty is None else uncertainty["seconds"],
+            **selected_diagnostics,
         }
 
     def action(self, data):

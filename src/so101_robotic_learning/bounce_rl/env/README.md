@@ -25,6 +25,14 @@ and `ball_too_far`. Episode reports retain these causes. TensorBoard logs
 `eval/fall_rate`. Vector environments reset automatically after termination.
 Direct users of `BounceEnv` must call `reset()` after `terminated=True`.
 
+## Optional observation-camera rendering
+
+`render_observation_camera=True` is the default for PPO/SAC. Controllers that do
+not consume images, such as MPC, can pass `False` to avoid creating or rendering
+the policy camera. The observation dictionary keeps the same shape with zero
+image pixels. State observations, physics and rewards are unchanged. The viewer
+and explicitly requested video camera remain available independently.
+
 See [rewards/](../rewards/README.md) for the objective and [rl/](../rl/README.md#gravity-curriculum) for the curriculum.
 
 [Back to Bounce RL](../README.md)

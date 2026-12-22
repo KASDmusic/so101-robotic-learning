@@ -500,6 +500,13 @@ def single(args, parser):
     LargeSearch(args).run()
 
 
+def trajectory(args, parser):
+    from so101_robotic_learning.bounce_rl.mpc.trajectory_search import TrajectorySearch
+    TrajectorySearch(args.config, args.calibration_report, args.output, args.trials,
+                     args.search_seconds, args.benchmark_seconds, args.seed,
+                     args.benchmark_seed, args.top).run()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -509,6 +516,17 @@ def main(argv=None):
     command = commands.add_parser("multi", help="Search, repeated validation and limits exploration.")
     configure_multi(command)
     command.set_defaults(handler=multi, command_parser=command)
+    command = commands.add_parser("trajectory", help="Optimize ballistic history and interception with stereo RGB.")
+    command.add_argument("--config", type=Path, required=True)
+    command.add_argument("--calibration-report", type=Path, required=True)
+    command.add_argument("--output", type=Path, required=True)
+    command.add_argument("--trials", type=int, default=12)
+    command.add_argument("--search-seconds", type=float, default=3.)
+    command.add_argument("--benchmark-seconds", type=float, default=6.)
+    command.add_argument("--seed", type=int, default=42)
+    command.add_argument("--benchmark-seed", type=int, default=84)
+    command.add_argument("--top", type=int, default=2)
+    command.set_defaults(handler=trajectory, command_parser=command)
     args = parser.parse_args(argv)
     args.handler(args, args.command_parser)
 

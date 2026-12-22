@@ -354,6 +354,91 @@ def summary(args, parser):
     render(args.input, args.output)
 
 
+def configure_benchmark(parser):
+    parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--baseline", type=Path, required=True, help="Archived reference mpc.py.")
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--samples", type=int, default=12)
+    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--execution", action="store_true", help="Also replay commands to compare rendering and logging.")
+    parser.add_argument("--episodes", action="store_true", help="Also run one six-second async episode per alternative.")
+
+
+def benchmark(args, parser):
+    if args.samples < 1 or args.repeats < 1:
+        parser.error("samples and repeats must be positive.")
+    import sys
+    sys.path.insert(0, str(ROOT / "src"))
+    from so101_robotic_learning.bounce_rl.mpc.benchmark import benchmark as compare
+    compare(args.report, args.baseline, args.output, args.samples, args.repeats)
+    if args.execution:
+        from so101_robotic_learning.bounce_rl.mpc.benchmark import benchmark_execution
+        benchmark_execution(args.report, args.output.with_name(args.output.stem + "_execution.json"), args.repeats)
+    if args.episodes:
+        from so101_robotic_learning.bounce_rl.mpc.benchmark import benchmark_episodes
+        benchmark_episodes(args.report, args.baseline, args.output.with_name(args.output.stem + "_episodes.json"))
+
+
+def configure_vision_compare(parser):
+    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--seconds", type=float, default=6.)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--width", type=int, default=1280)
+    parser.add_argument("--height", type=int, default=720)
+    parser.add_argument("--cameras", nargs="+", default=["overview_cam"])
+    parser.add_argument("--sync", action="store_true", help="Use synchronous planning to remove asynchronous handoff scheduling.")
+
+
+def vision_compare(args, parser):
+    import sys
+    sys.path.insert(0, str(ROOT / "src"))
+    from so101_robotic_learning.bounce_rl.mpc.evaluation import compare_vision
+    compare_vision(args.config, args.output, args.seconds, args.seed, args.sync, args.width, args.height, args.cameras)
+
+
+def configure_robust_compare(parser):
+    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--robust-config", type=Path)
+    parser.add_argument("--seconds", type=float, default=6.)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--timing-report", type=Path, help="Prior stereo report for paired worker timings.")
+    parser.add_argument("--reference-planner", type=Path, help="Archived mpc.py to check nominal compatibility.")
+    parser.add_argument("--timing-only", action="store_true")
+    parser.add_argument("--samples", type=int, default=12)
+    parser.add_argument("--repeats", type=int, default=3)
+
+
+def robust_compare(args, parser):
+    import sys
+    sys.path.insert(0, str(ROOT / "src"))
+    if args.timing_only and args.timing_report is None:
+        parser.error("--timing-only requires --timing-report")
+    if args.timing_report is not None:
+        from so101_robotic_learning.bounce_rl.mpc.benchmark import benchmark_robust
+        benchmark_robust(args.config, args.timing_report, args.output / "planning_benchmark.json",
+                args.samples, args.repeats, args.robust_config, args.reference_planner)
+    if args.timing_only:
+        return
+    from so101_robotic_learning.bounce_rl.mpc.evaluation import compare_robust
+    compare_robust(args.config, args.output, args.seconds, args.seed, args.robust_config)
+
+
+def trajectory_compare(args, parser):
+    import sys
+    sys.path.insert(0, str(ROOT / "src"))
+    from so101_robotic_learning.bounce_rl.mpc.evaluation import compare_trajectory
+    from so101_robotic_learning.bounce_rl.mpc.benchmark import benchmark_trajectory
+    if args.timing_only and args.timing_report is None:
+        parser.error("--timing-only requires --timing-report")
+    if not args.timing_only:
+        compare_trajectory(args.config, args.output, args.seconds, args.seed, args.rendezvous_weight)
+    if args.timing_report is not None:
+        benchmark_trajectory(args.config, args.timing_report, args.output / "paired_timing.json",
+                args.samples, args.repeats, args.rendezvous_weight)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -363,6 +448,26 @@ def main(argv=None):
     command = commands.add_parser("timing", help="Export decision timings, optionally watching a running study.")
     configure_timing(command)
     command.set_defaults(handler=timing, command_parser=command)
+    command = commands.add_parser("benchmark", help="Compare planner optimizations on identical recorded states.")
+    configure_benchmark(command)
+    command.set_defaults(handler=benchmark, command_parser=command)
+    command = commands.add_parser("vision-compare", help="Compare exact and RGB-estimated ball state in closed loop.")
+    configure_vision_compare(command)
+    command.set_defaults(handler=vision_compare, command_parser=command)
+    command = commands.add_parser("robust-compare", help="Compare nominal and robust async MPC with stereo.")
+    configure_robust_compare(command)
+    command.set_defaults(handler=robust_compare, command_parser=command)
+    command = commands.add_parser("trajectory-compare", help="Compare raw, ballistic history and interception cost.")
+    command.add_argument("--config", type=Path, required=True)
+    command.add_argument("--output", type=Path, required=True)
+    command.add_argument("--seconds", type=float, default=6.)
+    command.add_argument("--seed", type=int, default=42)
+    command.add_argument("--rendezvous-weight", type=float, default=500.)
+    command.add_argument("--timing-report", type=Path)
+    command.add_argument("--timing-only", action="store_true")
+    command.add_argument("--samples", type=int, default=12)
+    command.add_argument("--repeats", type=int, default=3)
+    command.set_defaults(handler=trajectory_compare, command_parser=command)
     args = parser.parse_args(argv)
     args.handler(args, args.command_parser)
 

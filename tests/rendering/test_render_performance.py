@@ -23,6 +23,35 @@ class ZeroPolicy:
 
 
 class RenderPerformanceTests(unittest.TestCase):
+    def test_disabling_unused_policy_camera_preserves_physics_and_rewards(self):
+        baseline = self.make_env(log_step_timing=False)
+        no_camera = self.make_env(render_observation_camera=False, log_step_timing=False)
+        baseline.reset(seed=42)
+        actual, _ = no_camera.reset(seed=42)
+        self.assertIsNone(no_camera.renderer)
+        self.assertTrue(no_camera.observation_space.contains(actual))
+        self.assertFalse(actual["image"].any())
+        for _ in range(3):
+            action = np.linspace(-.1, .1, no_camera.model.nu)
+            expected = baseline.step(action)
+            actual = no_camera.step(action)
+            np.testing.assert_array_equal(actual[0]["state"], expected[0]["state"])
+            self.assertEqual(actual[1:4], expected[1:4])
+            self.assertEqual(actual[4]["task_metrics"], expected[4]["task_metrics"])
+
+    def test_video_capture_remains_available_without_policy_camera(self):
+        env = self.make_env(render_observation_camera=False, record_video=True,
+                            video_camera_name="overview_cam", video_width=96, video_height=64,
+                            log_step_timing=False)
+        obs, _ = env.reset()
+        self.assertIsNone(env.renderer)
+        self.assertIsNotNone(env.video_renderer)
+        self.assertFalse(obs["image"].any())
+        frames = env.pop_render_frames()
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0].shape, (64, 96, 3))
+        self.assertTrue(frames[0].any())
+
     def make_env(self, **kwargs):
         env = BounceEnv(str(XML), render_profile="train_fast", **kwargs)
         self.addCleanup(env.close)

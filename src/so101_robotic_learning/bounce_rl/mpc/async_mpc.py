@@ -60,16 +60,18 @@ def _plan_in_worker(state, prefix, guess):
     started = perf_counter()
     mujoco.mj_setState(planner.model, data, state, mujoco.mjtState.mjSTATE_INTEGRATION)
     mujoco.mj_forward(planner.model, data)
+    if guess is None:
+        planner.reset()
+    planner.config = _worker_initial_config if guess is None else _worker_replan_config
+    uncertainty = (None if planner.config.robust is None else
+                   planner.robust_search.prepare(data, planner.config.robust, prefix))
     for ctrl in prefix:
         data.ctrl[:] = ctrl
         for _ in range(planner.frame_skip):
             mujoco.mj_step(planner.model, data)
             # Match BounceEnv's synchronization after every physics substep.
             mujoco.mj_forward(planner.model, data)
-    if guess is None:
-        planner.reset()
-    planner.config = _worker_initial_config if guess is None else _worker_replan_config
-    controls, info = planner.plan(data, initial_guess=guess)
+    controls, info = planner.plan(data, initial_guess=guess, uncertainty=uncertainty)
     info["job_seconds"] = perf_counter() - started
     return CommandPlan(float(data.time), planner.dt, controls), info
 
@@ -152,8 +154,8 @@ class AsyncMPC:
             # Include forecasting time, with margin; round to decision boundaries.
             duration = info["job_seconds"]
             if status == "bootstrap":
-                ratio = (self.replan_config.population * self.replan_config.iterations
-                         / (self.config.population * self.config.iterations))
+                ratio = (self.replan_config.rollouts_per_iteration * self.replan_config.iterations
+                         / (self.config.rollouts_per_iteration * self.config.iterations))
                 duration = info["planning_seconds"] * ratio + .01
             self.lead_steps = max(1, int(np.ceil(1.3 * duration / self.dt)))
 

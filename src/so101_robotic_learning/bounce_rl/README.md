@@ -9,6 +9,7 @@ The project supports PPO/SAC training and an experimental MPC controller.
 - [Rewards and penalties](rewards/README.md)
 - [PPO/SAC training, resumption, curriculum and hyperparameter search](rl/README.md)
 - [How the MPC works](mpc/README.md)
+- [Camera-based ball state estimation](perception/README.md)
 - [Scripts and benchmarking](../../../scripts/bounce_rl/README.md)
 - [Notebooks](../../../notebooks/bounce_rl/README.md)
 

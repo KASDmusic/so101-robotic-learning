@@ -8,11 +8,13 @@ A MuJoCo environment where the SO101 arm controls a paddle to keep a ball bounci
 
 The controller simulates candidate movement sequences and selects the one that best maintains the bounces. The robot executes the selected commands while the next plan is being computed.
 
+#### 1) MPC using ground-truth positions and velocities from the simulation
+
 <div align="center">
 <img src="img/mpc.gif" width="640" alt="SO101 juggling with MPC control, seen from the external camera">
 </div>
 
-Camera-based MPC with synchronized ball tracking and prediction-error curves from two cameras.
+#### 2) Camera-based MPC with synchronized ball tracking and prediction-error curves from two cameras.
 
 <div align="center">
 <img src="img/mpc_tracking.gif" width="960" alt="Two synchronized camera views with ball detection contours, predicted positions and dynamic prediction-error curves">

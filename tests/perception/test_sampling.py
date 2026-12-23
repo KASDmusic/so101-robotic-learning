@@ -38,6 +38,12 @@ class SamplingTests(unittest.TestCase):
         frames = [t for t in np.arange(1, 501) * .002 if clock.due(t)]
         np.testing.assert_allclose(frames, np.arange(1, 26) * .04, atol=1e-12)
 
+    def test_120hz_camera_and_60hz_control_align_on_600hz_physics(self):
+        clock = CameraClock(120., 1 / 600)
+        frames = [0.] + [t for t in np.arange(1, 601) / 600 if clock.due(t)]
+        np.testing.assert_allclose(np.diff(frames), 1 / 120, atol=1e-12)
+        np.testing.assert_allclose(frames[::2], np.arange(61) / 60, atol=1e-12)
+
     def test_physics_observer_callback_does_not_change_the_trajectory(self):
         times = []
         def observer(model, data):

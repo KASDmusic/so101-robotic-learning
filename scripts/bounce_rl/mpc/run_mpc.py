@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "src"))
 from so101_robotic_learning.bounce_rl.env.bounce_env import BounceEnv
 from so101_robotic_learning.bounce_rl.env.bounce_events import BounceConfig
-from so101_robotic_learning.bounce_rl.mpc.mpc import MPCConfig, ShootingMPC
+from so101_robotic_learning.bounce_rl.mpc.mpc import MPCConfig, ShootingMPC, control_timing, retime_horizon
 from so101_robotic_learning.bounce_rl.mpc.async_mpc import AsyncMPC
 
 
@@ -32,6 +32,8 @@ def configure_run(parser):
     parser.add_argument("--hybrid-config", type=Path, help="Optional HybridConfig JSON settings, stereo only.")
     parser.add_argument("--camera-calibration", type=Path, help="Checkerboard calibration JSON, estimated poses only.")
     parser.add_argument("--camera-hz", type=float, help="Independent simulated camera rate, hybrid stereo only.")
+    parser.add_argument("--control-hz", type=int, choices=(25, 60), help="Control rate, default taken from timing.control_hz or 25 Hz.")
+    parser.add_argument("--horizon-seconds", type=float, help="Override physical lookahead, rounded to the closest control interval.")
     parser.add_argument("--vision-history-window", type=int, default=6)
     parser.add_argument("--vision-reset-threshold", type=float, default=.008,
                         help="Ballistic prediction residual that resets history, in meters.")
@@ -65,14 +67,24 @@ def configure_run(parser):
     parser.add_argument("--gif", type=Path, help="Save a slow-motion GIF with planning times.")
     parser.add_argument("--report", type=Path, help="Write diagnostics and actual BounceTracker metrics as JSON.")
     parser.add_argument("--config", type=Path,
-                        help="JSON with mpc/async settings overriding the corresponding CLI settings.")
+                        help="JSON with mpc/async settings and optional timing.control_hz.")
 
 
 def run(args, parser):
     settings = json.loads(args.config.read_text(encoding="utf-8")) if args.config else {}
-    if not isinstance(settings, dict) or set(settings) - {"mpc", "async"}:
-        parser.error("--config must contain only mpc and async objects.")
+    if not isinstance(settings, dict) or set(settings) - {"mpc", "async", "timing"}:
+        parser.error("--config must contain only mpc, async and optional timing objects.")
     mpc_settings, async_settings = settings.get("mpc", {}), settings.get("async", {})
+    timing_settings = settings.get("timing", {})
+    if not isinstance(timing_settings, dict) or set(timing_settings) - {"control_hz"}:
+        parser.error("timing accepts only control_hz")
+    reference_control_hz = timing_settings.get("control_hz", 25)
+    control_hz = reference_control_hz if args.control_hz is None else args.control_hz
+    try:
+        control_timing(reference_control_hz)
+        physics_dt, frame_skip = control_timing(control_hz)
+    except ValueError as error:
+        parser.error(str(error))
     if (not isinstance(mpc_settings, dict) or not isinstance(async_settings, dict)
             or {"seed", "nominal_targets"}.intersection(mpc_settings)
             or set(async_settings) - {"planning_lead", "replan_iterations", "replan_population"}):
@@ -87,7 +99,7 @@ def run(args, parser):
         parser.error("Hybrid estimation currently requires two cameras")
     if args.camera_calibration is not None and (args.state_source != "vision" or len(args.vision_cameras) != 2):
         parser.error("--camera-calibration requires vision control with two cameras")
-    if args.camera_hz is not None and (not np.isfinite(args.camera_hz) or not 0 < args.camera_hz <= 500
+    if args.camera_hz is not None and (not np.isfinite(args.camera_hz) or not 0 < args.camera_hz <= 1 / physics_dt
             or args.state_source != "vision" or args.vision_filter != "hybrid" or len(args.vision_cameras) != 2):
         parser.error("--camera-hz requires hybrid stereo vision and a rate no faster than physics")
     if args.ball_position is not None and not np.isfinite(args.ball_position).all():
@@ -100,7 +112,8 @@ def run(args, parser):
     sensor = None
     try:
         env = BounceEnv(str(args.xml.resolve()), render_mode=None if args.headless else "human",
-                        frame_skip=20, max_episode_steps=args.steps, render_profile="train_fast",
+                        frame_skip=frame_skip, mujoco_step_periode=physics_dt,
+                        max_episode_steps=args.steps, render_profile="train_fast",
                         video_camera_name="overview_cam", video_width=480, video_height=320,
                         record_video=args.gif is not None, log_step_timing=False,
                         render_observation_camera=args.observation_camera)
@@ -134,6 +147,11 @@ def run(args, parser):
         config_values = dict(horizon=args.horizon, population=args.population, iterations=args.iterations,
                              threads=args.threads, target_height=args.target_height, target_xy=tuple(args.target_xy))
         config_values.update(mpc_settings)
+        try:
+            config_values["horizon"], requested_horizon_seconds = retime_horizon(
+                config_values["horizon"], reference_control_hz, control_hz, args.horizon_seconds)
+        except ValueError as error:
+            parser.error(str(error))
         config_values.setdefault("elites", max(2, min(8, config_values["population"] // 4)))
         config_values.setdefault("knots", min(4, config_values["horizon"]))
         config = MPCConfig(**config_values, seed=args.seed, nominal_targets=nominal)
@@ -332,6 +350,9 @@ def run(args, parser):
                   "camera_hz_requested": args.camera_hz,
                   "camera_records": camera_records, "camera_capture_attempts": camera_attempts,
                   "camera_failure": camera_failure,
+                  "physics_timestep_s": float(env.model.opt.timestep), "frame_skip": env.frame_skip,
+                  "control_hz": control_hz, "reference_control_hz": reference_control_hz,
+                  "horizon_seconds_requested": requested_horizon_seconds,
                   "ball_radius_m": float(env.model.geom_size[env.bounce_tracker.ball, 0]),
                   "vision_resolution": [args.vision_width, args.vision_height] if sensor else None,
                   "vision_cameras": args.vision_cameras if sensor else None,
@@ -367,7 +388,7 @@ def run(args, parser):
                 image = Image.fromarray(frame)
                 draw = ImageDraw.Draw(image)
                 draw.rectangle((0, 0, image.width, 22), fill="black")
-                draw.text((6, 5), f"MPC simulation | planning {planning_time * 1000:.0f} ms / budget 40 ms", fill="white")
+                draw.text((6, 5), f"MPC simulation | planning {planning_time * 1000:.0f} ms / budget {controller.dt * 1000:.1f} ms", fill="white")
                 images.append(image)
             args.gif.parent.mkdir(parents=True, exist_ok=True)
             images[0].save(args.gif, save_all=True, append_images=images[1:], loop=0,
@@ -415,10 +436,12 @@ def replay(args, parser):
     if not records or any("motor_targets_rad" not in row for row in records):
         parser.error("The report must contain recorded motor targets for every decision.")
     dt = report["decision_interval_s"]
-    frame_skip = round(dt / .002)
-    if frame_skip < 1 or not np.isclose(frame_skip * .002, dt):
-        parser.error("This replay expects the original 2 ms physics timestep.")
+    physics_dt = report.get("physics_timestep_s", .002)
+    frame_skip = report.get("frame_skip", round(dt / physics_dt))
+    if frame_skip < 1 or not np.isclose(frame_skip * physics_dt, dt):
+        parser.error("Recorded physics and control intervals are inconsistent.")
     env = BounceEnv(report["xml"], frame_skip=frame_skip, max_episode_steps=len(records),
+                    mujoco_step_periode=physics_dt,
                     render_mode=None, render_profile="train_fast", camera_fps=round(1 / dt),
                     record_video=True, video_camera_name=args.camera, video_width=args.width,
                     video_height=args.height, video_render_profile="standard",

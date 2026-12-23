@@ -6,7 +6,7 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
-from so101_robotic_learning.bounce_rl.mpc.mpc import MPCConfig, ShootingMPC
+from so101_robotic_learning.bounce_rl.mpc.mpc import MPCConfig, ShootingMPC, control_timing, retime_horizon
 
 from tests import PROJECT_ROOT
 
@@ -16,6 +16,22 @@ XML = ROOT / "assets/mjcf/so101_new_calib copy.xml"
 
 
 class MPCTests(unittest.TestCase):
+    def test_exact_60hz_control_preserves_physical_horizon_and_supports_native_presets(self):
+        physics_dt, substeps = control_timing(60)
+        self.assertAlmostEqual(physics_dt * substeps, 1 / 60)
+        self.assertEqual(substeps, 10)
+        horizon, requested = retime_horizon(8, 25, 60)
+        self.assertEqual(horizon, 19)
+        self.assertAlmostEqual(requested, .32)
+        self.assertLess(abs(horizon / 60 - requested), 1 / 120)
+        self.assertEqual(retime_horizon(19, 60, 60)[0], 19)
+        self.assertEqual(retime_horizon(15, 25, 60)[0], 36)
+        self.assertEqual(retime_horizon(19, 60, 25)[0], 8)
+        self.assertEqual(retime_horizon(8, 25, 60, seconds=.5)[0], 30)
+        for action in (lambda: control_timing(62.5), lambda: control_timing(True),
+                       lambda: retime_horizon(8, 25, 60, seconds=float("nan"))):
+            with self.assertRaises(ValueError):
+                action()
     def test_vectorized_interpolation_matches_numpy_at_knots_and_between_them(self):
         model, data, controller = self.make_controller()
         try:

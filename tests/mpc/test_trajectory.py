@@ -251,23 +251,39 @@ class EvaluationTests(unittest.TestCase):
         from so101_robotic_learning.bounce_rl.mpc.benchmark import recorded_states
         xml = str(PROJECT_ROOT / "assets/mjcf/so101_new_calib copy.xml")
         model = mujoco.MjModel.from_xml_path(xml)
-        model.opt.timestep = .002
         model.opt.gravity[:] = [0, 0, -9.81]
         ball = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "ball")
         model.body_mass[model.geom_bodyid[ball]] = .003
-        data = mujoco.MjData(model)
-        mujoco.mj_forward(model, data)
-        targets = data.ctrl.copy()
-        for _ in range(5):
-            mujoco.mj_step(model, data)
+        for physics_dt, interval, frame_skip in ((.002, .04, 20), (1 / 600, 1 / 60, 10)):
+            model.opt.timestep = physics_dt
+            data = mujoco.MjData(model)
             mujoco.mj_forward(model, data)
-        report = dict(xml=xml, gravity_m_s2=9.81, bounce_config=dict(ball_geom="ball"),
-                      initial_pose="xml", initial_ball_position_override=None, decision_interval_s=.04,
-                      steps=[dict(motor_targets_rad=targets.tolist(), sim_time_s=float(data.time),
-                                  ball_position_m=data.geom_xpos[ball].tolist())])
-        _, states, error = recorded_states(report, 1)
-        self.assertEqual(len(states), 1)
-        self.assertEqual(error, 0)
+            targets = data.ctrl.copy()
+            for _ in range(5):
+                mujoco.mj_step(model, data)
+                mujoco.mj_forward(model, data)
+            report = dict(xml=xml, gravity_m_s2=9.81, bounce_config=dict(ball_geom="ball"),
+                          initial_pose="xml", initial_ball_position_override=None, decision_interval_s=interval,
+                          steps=[dict(motor_targets_rad=targets.tolist(), sim_time_s=float(data.time),
+                                      ball_position_m=data.geom_xpos[ball].tolist())])
+            if frame_skip == 10:
+                report.update(physics_timestep_s=physics_dt, frame_skip=frame_skip)
+            reconstructed, states, error = recorded_states(report, 1)
+            self.assertEqual(len(states), 1)
+            self.assertEqual(error, 0)
+            self.assertAlmostEqual(reconstructed.opt.timestep, physics_dt)
+
+    def test_episode_duration_uses_native_or_overridden_control_frequency(self):
+        with tempfile.TemporaryDirectory() as temporary, \
+             patch.object(evaluation.subprocess, "run", side_effect=self.fake_episode) as run:
+            config = dict(mpc=dict(horizon=19), timing=dict(control_hz=60))
+            evaluation.run_episode(config, Path(temporary) / "native", .1, 84)
+            command = run.call_args.args[0]
+            self.assertEqual(command[command.index("--steps") + 1], "6")
+            evaluation.run_episode(config, Path(temporary) / "override", .08, 84, control_hz=25)
+            command = run.call_args.args[0]
+            self.assertEqual(command[command.index("--steps") + 1], "2")
+            self.assertEqual(command[command.index("--control-hz") + 1], "25")
 
     def fake_episode(self, command, **kwargs):
         path = Path(command[command.index("--report") + 1])

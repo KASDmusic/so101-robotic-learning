@@ -27,7 +27,7 @@ def load_reference(path):
 def recorded_states(report, count):
     """Reconstruct real episode states, including warmstarts, without rendering."""
     model = mujoco.MjModel.from_xml_path(report["xml"])
-    model.opt.timestep = .002
+    model.opt.timestep = report.get("physics_timestep_s", .002)
     model.opt.gravity[:] = (0, 0, -report["gravity_m_s2"])
     ball = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, report["bounce_config"]["ball_geom"])
     body = int(model.geom_bodyid[ball])
@@ -109,9 +109,10 @@ def _paired_workers(report, configs, estimates, samples, repeats, reference_plan
             mujoco.mj_getState(model, private, snapshot, spec)
             states[name].append(snapshot)
         prefixes.append(np.tile(feedback.ctrl, (2, 1)))
-    planners = {name: ShootingMPC(model, config=cfg) for name, cfg in configs.items()}
+    frame_skip = report.get("frame_skip", round(report["decision_interval_s"] / model.opt.timestep))
+    planners = {name: ShootingMPC(model, frame_skip=frame_skip, config=cfg) for name, cfg in configs.items()}
     data = {name: mujoco.MjData(model) for name in configs}
-    golden = None if reference_planner is None else load_reference(Path(reference_planner))(model, config=configs["current_nominal"])
+    golden = None if reference_planner is None else load_reference(Path(reference_planner))(model, frame_skip=frame_skip, config=configs["current_nominal"])
     times, records = {name: [] for name in configs}, {name: [] for name in configs}
     fields = ("_worker_planner", "_worker_data", "_worker_initial_config", "_worker_replan_config")
     previous = [getattr(async_mpc, name) for name in fields]
@@ -394,7 +395,6 @@ def benchmark_camera_calibration(reference_report, calibration_path, output):
                "Estimated extrinsics are fixed point estimates. Their uncertainty is not propagated."]))
 
 
-
 def benchmark(report_path, baseline_path, output, samples=12, repeats=3):
     report_path, baseline_path, output = map(Path, (report_path, baseline_path, output))
     report = json.loads(report_path.read_text(encoding="utf-8"))
@@ -418,7 +418,8 @@ def benchmark(report_path, baseline_path, output, samples=12, repeats=3):
         "population_24": (ShootingMPC, replace(config, population=24)),
         "population_16": (ShootingMPC, replace(config, population=16)),
     }
-    controllers = {name: cls(model, config=cfg) for name, (cls, cfg) in variants.items()}
+    frame_skip = report.get("frame_skip", round(report["decision_interval_s"] / model.opt.timestep))
+    controllers = {name: cls(model, frame_skip=frame_skip, config=cfg) for name, (cls, cfg) in variants.items()}
     data = mujoco.MjData(model)
     timings = {name: [] for name in variants}
     differences = {name: dict(max_command_error=0., max_cost_error=0.) for name in variants}
@@ -500,7 +501,8 @@ def benchmark_execution(report_path, output, repeats=3):
         for name in rng.permutation(list(variants)):
             camera, logging = variants[name]
             env = BounceEnv(report["xml"], max_episode_steps=len(report["steps"]),
-                            frame_skip=round(report["decision_interval_s"] / .002),
+                            frame_skip=report.get("frame_skip", round(report["decision_interval_s"] / report.get("physics_timestep_s", .002))),
+                            mujoco_step_periode=report.get("physics_timestep_s", .002),
                             render_mode=None, render_profile="train_fast", log_step_timing=False,
                             bounce_config=BounceConfig(**report["bounce_config"]),
                             render_observation_camera=camera)

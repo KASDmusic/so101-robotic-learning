@@ -74,7 +74,9 @@ def replay(report_path, gif_path, width=640, height=360, slowdown=1.):
         raise ValueError("A two-camera report with one observation per decision is required")
     dt = report["decision_interval_s"]
     errors = prediction_errors(observations, [0, 0, -report["gravity_m_s2"]])
-    env = BounceEnv(report["xml"], frame_skip=round(dt / .002), max_episode_steps=len(records),
+    physics_dt = report.get("physics_timestep_s", .002)
+    env = BounceEnv(report["xml"], frame_skip=report.get("frame_skip", round(dt / physics_dt)),
+                    mujoco_step_periode=physics_dt, max_episode_steps=len(records),
                     render_mode=None, render_profile="train_fast", record_video=False,
                     render_observation_camera=False, bounce_config=BounceConfig(**report["bounce_config"]),
                     log_step_timing=False)

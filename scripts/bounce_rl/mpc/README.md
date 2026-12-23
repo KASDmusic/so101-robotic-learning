@@ -25,8 +25,9 @@ remain available. `--observation-camera` restores policy-camera rendering for
 comparisons. `--verbose-steps` enables per-decision console diagnostics.
 Asynchronous mode is the default: after an initial calculation while the robot
 is stationary, the arm executes timestamped commands from a buffer while a separate
-process prepares the next one. The simulation targets one decision every 40 ms
-of wall-clock time.
+process prepares the next one. The default control interval is 40 ms (25 Hz).
+`--control-hz 60` selects 16.667 ms. The loop attempts wall-clock pacing, but
+rendering and computation can make simulation slower than real time.
 To start with a horizontal paddle and a ball above it:
 
 ```bash
@@ -455,8 +456,9 @@ python scripts/bounce_rl/mpc/analyze_mpc.py camera-rate-compare --config path/to
 Both cases use the same checkerboard geometry, hybrid observer, Full HD stereo
 images and MPC settings. `--hybrid-config` optionally fixes observer settings.
 Each case runs once, sequentially. The baseline uses 25 Hz camera sampling and
-the alternative requests 120 Hz. Both use 25 Hz control and 500 Hz physics.
-Control rate and planning horizon are identical between variants.
+the alternative requests 120 Hz. Both use the configuration's native control
+rate, defaulting to 25 Hz with 500 Hz physics. Control rate and planning horizon
+are identical between variants. A native 60 Hz preset uses 600 Hz physics.
 
 For a single run, pass `--camera-hz 120` to `run_mpc.py run`, with
 `--state-source vision --vision-filter hybrid --vision-cameras overview_cam overview_cam_2`.
@@ -486,5 +488,41 @@ camera/control estimation errors, planning costs, bounces and stop causes.
 Wall-clock camera rate excludes the initial setup/bootstrap image. The sampler
 adds no simulated exposure delay, rolling shutter or motion blur. Observer
 parameters are held fixed, not retuned for the faster update rate.
+
+## 60 Hz control
+
+Add `--control-hz 60` to a normal `run_mpc.py run` command. Camera rate remains
+independent, so use `--camera-hz 120` for two camera updates per control interval.
+The exact clocks are 600 Hz physics, ten substeps per command and five substeps
+per camera frame. This changes the physics timestep from 2 ms to 1.667 ms.
+
+The runner preserves the configuration's physical lookahead as closely as an
+integer horizon allows. An old 25 Hz configuration with eight horizon steps
+(0.32 s) becomes nineteen steps at 60 Hz (0.316667 s). Fifteen steps at 25 Hz
+(0.6 s) become thirty-six. `--horizon-seconds 0.32` supplies an explicit duration.
+Rates of joint-target change remain expressed in radians per second.
+
+Old configuration files are assumed to describe 25 Hz steps. To save a native
+60 Hz configuration without rescaling its horizon again, include:
+
+```json
+{
+  "timing": {"control_hz": 60},
+  "mpc": {"horizon": 19},
+  "async": {"replan_iterations": 1, "replan_population": 32}
+}
+```
+
+`--control-hz` overrides the file's native rate while retaining its lookahead.
+Without an override, the file's rate is used. Without a `timing` section or flag,
+the existing 25 Hz behavior is retained. `--steps` counts commands, so 600 steps
+now represent ten simulated seconds. Episode/replay tools use recorded timestep
+and substep metadata rather than assuming a 2 ms physics step.
+
+This changes command execution frequency. Sequence optimization stays
+asynchronous and is not guaranteed to finish sixty plans per wall-clock second.
+Full HD camera processing still limits real-time performance. Increasing the
+rate alone does not demonstrate improved stability and requires separate
+performance validation with the new physics timestep.
 
 [Back to scripts](../README.md)

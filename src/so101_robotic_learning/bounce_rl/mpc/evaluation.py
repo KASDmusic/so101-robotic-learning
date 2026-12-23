@@ -11,7 +11,7 @@ from time import perf_counter
 import mujoco
 import numpy as np
 
-from .mpc import MPCConfig
+from .mpc import MPCConfig, control_timing
 from .robust import RobustSearchConfig
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -44,9 +44,11 @@ def snapshot_sources(output):
 def run_episode(settings, directory, seconds, seed, source="vision", method="raw",
                 cameras=STEREO_CAMERAS, width=1920, height=1080, synchronous=False,
                 history_window=6, reset_threshold=.008, reuse=False, timeout=None, hybrid_config=None, camera_calibration=None,
-                camera_hz=None):
-    if seconds <= 0 or not np.isfinite(seconds) or abs(seconds / .04 - round(seconds / .04)) > 1e-6:
-        raise ValueError("seconds must be a positive multiple of 40 ms")
+                camera_hz=None, control_hz=None, horizon_seconds=None):
+    selected_hz = settings.get("timing", {}).get("control_hz", 25) if control_hz is None else control_hz
+    control_timing(selected_hz)
+    if seconds <= 0 or not np.isfinite(seconds) or abs(seconds * selected_hz - round(seconds * selected_hz)) > 1e-6:
+        raise ValueError("seconds must be a positive multiple of the selected control interval")
     if seed < 0 or width < 1 or height < 1 or len(cameras) not in (1, 2) or len(set(cameras)) != len(cameras):
         raise ValueError("Require a nonnegative seed, positive dimensions and one or two distinct cameras")
     directory = Path(directory).resolve()
@@ -55,7 +57,7 @@ def run_episode(settings, directory, seconds, seed, source="vision", method="raw
     config.write_text(json.dumps(settings, indent=2), encoding="utf-8")
     command = [sys.executable, str(ROOT / "scripts/bounce_rl/mpc/run_mpc.py"), "run", "--headless",
                "--start-ready", "--ball-position", ".38", "0", ".7", "--seed", str(seed),
-               "--steps", str(round(seconds / .04)), "--state-source", source,
+               "--steps", str(round(seconds * selected_hz)), "--state-source", source,
                "--vision-filter", method, "--vision-width", str(width), "--vision-height", str(height),
                "--vision-cameras", *cameras, "--vision-history-window", str(history_window),
                "--vision-reset-threshold", str(reset_threshold), "--config", str(config), "--report", str(report_path)]
@@ -69,6 +71,10 @@ def run_episode(settings, directory, seconds, seed, source="vision", method="raw
         command.extend(("--camera-calibration", str(Path(camera_calibration).resolve())))
     if camera_hz is not None:
         command.extend(("--camera-hz", str(camera_hz)))
+    if control_hz is not None:
+        command.extend(("--control-hz", str(control_hz)))
+    if horizon_seconds is not None:
+        command.extend(("--horizon-seconds", str(horizon_seconds)))
     started = perf_counter()
     if not reuse or not report_path.exists():
         with (directory / "stdout.log").open("w", encoding="utf-8") as log:
@@ -102,6 +108,7 @@ def episode_metrics(report, seconds, report_path, elapsed=0.):
                 stop_reason=report["stop_reason"] or metrics["termination_reason"],
                 state_source=report["state_source"], filtering=report["vision_filter"],
                 camera_geometry_source=report.get("camera_geometry_source"),
+                control_hz=report.get("control_hz"),
                 camera_hz_requested=report.get("camera_hz_requested"), camera_frames=len(camera_records),
                 camera_hz_simulated=float(1 / np.mean(camera_intervals)) if len(camera_intervals) else None,
                 camera_interval_ms=statistics(camera_intervals * 1000),

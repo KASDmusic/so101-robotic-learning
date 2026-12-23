@@ -16,6 +16,28 @@ from .robust import RobustSearch, RobustSearchConfig, rollout_failures
 from . import interception
 
 
+def control_timing(hz):
+    """Return physics dt and integer substeps for supported exact control rates."""
+    if type(hz) is not int or hz not in (25, 60):
+        raise ValueError("Control frequency must be 25 or 60 Hz")
+    return (.002, 20) if hz == 25 else (1 / 600, 10)
+
+
+def retime_horizon(steps, reference_hz, target_hz, seconds=None):
+    """Keep the physical lookahead when changing the control discretization."""
+    control_timing(reference_hz)
+    control_timing(target_hz)
+    if type(steps) is not int or steps < 2:
+        raise ValueError("The reference horizon must contain at least two steps")
+    requested = steps / reference_hz if seconds is None else float(seconds)
+    if not np.isfinite(requested) or requested <= 0:
+        raise ValueError("The requested horizon duration must be finite and positive")
+    result = int(round(requested * target_hz))
+    if result < 2:
+        raise ValueError("The requested horizon must span at least two control intervals")
+    return result, requested
+
+
 @dataclass(frozen=True)
 class MPCConfig:
     horizon: int = 15

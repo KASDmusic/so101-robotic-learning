@@ -129,6 +129,7 @@ class StereoBallSensor:
         self.cached = None
         self.last_rgbs = []
         self.last_centers = None
+        self.last_image_time = None
 
     def capture(self, camera_scene, paddle=None):
         timestamp = float(camera_scene.time)
@@ -137,6 +138,7 @@ class StereoBallSensor:
         started = perf_counter()
         if self.hybrid is not None and paddle is None:
             raise ValueError("Hybrid estimation requires paddle kinematics from robot encoders")
+        self.last_image_time = timestamp
         detections = []
         self.last_rgbs = []
         for name, renderer, tracker in zip(self.camera_names, self.renderers, self.trackers):
@@ -202,6 +204,22 @@ class StereoBallSensor:
                                    age, perf_counter() - started, detection, measurement_position=measurement,
                                    measurement_covariance=covariance,
                                    estimation_seconds=perf_counter() - estimation_started)
+        return self.cached
+
+    def predict_to(self, timestamp, paddle):
+        """Advance the hybrid observer to a control tick, without rendering RGB."""
+        if self.hybrid is None or self.cached is None:
+            raise ValueError("Prediction requires an initialized hybrid stereo observer")
+        if timestamp == self.cached.time_s:
+            return self.cached
+        if not np.isfinite(timestamp) or timestamp < self.cached.time_s:
+            raise ValueError("Prediction timestamps must increase")
+        if timestamp - self.last_measurement_time > self.max_prediction_age + 1e-8:
+            raise TrackingLostError("No recent accepted stereo observation")
+        started = perf_counter()
+        position, velocity, covariance, diagnostic = self.hybrid.update(None, timestamp, paddle=paddle)
+        self.cached = BallEstimate(position, velocity, timestamp, False, timestamp - self.last_measurement_time,
+            0., None, covariance=covariance, diagnostics=diagnostic, estimation_seconds=perf_counter() - started)
         return self.cached
 
     def close(self):

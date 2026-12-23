@@ -85,10 +85,14 @@ class BounceEnv(gym.Env):
         curriculum_training: bool = True,
         log_step_timing: bool = True,
         render_observation_camera: bool = True,
+        physics_step_callback=None,
     ):
         super().__init__()
         self.log_step_timing = log_step_timing
         self.render_observation_camera = bool(render_observation_camera)
+        if physics_step_callback is not None and not callable(physics_step_callback):
+            raise TypeError("physics_step_callback must be callable or None")
+        self.physics_step_callback = physics_step_callback
         if isinstance(gravity_curriculum, GravityCurriculumConfig):
             gravity_curriculum = GravityCurriculum(gravity_curriculum)
         if gravity_curriculum is not None and not isinstance(gravity_curriculum, GravityCurriculum):
@@ -522,6 +526,8 @@ class BounceEnv(gym.Env):
                 self._maybe_update_camera()
             if self.bounce_tracker.termination_reason is not None:
                 break
+            if self.physics_step_callback is not None:
+                self.physics_step_callback(self.model, self.data)
 
         self._episode_mechanical_energy_j += energy_step_j
         self._episode_segment_distance_integral_m_s += segment_distance_integral_m_s

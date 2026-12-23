@@ -446,4 +446,45 @@ For a single vision run, add `--camera-calibration path/to/calibration.json` to
 `run_mpc.py run`, together with `--state-source vision` and two `--vision-cameras`.
 Without this flag, the existing exact-camera geometry is retained.
 
+## Independent camera rate: 25 Hz versus 120 Hz
+
+```bash
+python scripts/bounce_rl/mpc/analyze_mpc.py camera-rate-compare --config path/to/config.json --camera-calibration reports/camera_calibration/calibration.json --output runs/camera_rate_comparison/new_comparison --seconds 10 --seed 84
+```
+
+Both cases use the same checkerboard geometry, hybrid observer, Full HD stereo
+images and MPC settings. `--hybrid-config` optionally fixes observer settings.
+Each case runs once, sequentially. The baseline uses 25 Hz camera sampling and
+the alternative requests 120 Hz. Both use 25 Hz control and 500 Hz physics.
+Control rate and planning horizon are identical between variants.
+
+For a single run, pass `--camera-hz 120` to `run_mpc.py run`, with
+`--state-source vision --vision-filter hybrid --vision-cameras overview_cam overview_cam_2`.
+Without this flag, the existing capture-at-control-step behavior is retained.
+
+Images are rendered on the first 2 ms physics tick at or after each camera
+deadline. At 120 Hz, actual gaps alternate between 8 and 10 ms, with less than
+2 ms scheduling delay. Both cameras observe the same simulated instant, with
+physics paused while they render. These are simulated sensor timestamps, not
+an assertion that the computer renders 120 stereo pairs per wall-clock second.
+
+The observer updates at every camera capture. If a control tick falls between
+images, the hybrid observer predicts forward using robot encoder feedback,
+without generating an additional image. The next camera update remains at its
+scheduled timestamp. `camera_records` contains actual image observations and
+`perception_records` contains the state estimates supplied at control ticks.
+
+The existing 120 ms accepted-measurement age limit remains active. A camera
+failure during a control interval is logged with its actual physics timestamp.
+The current held command finishes that interval, then execution stops before
+another command is issued. `camera_failure.time_s` identifies detection of the
+failure, while task duration can be up to one control interval later. Physical terminations
+still stop immediately at the physics substep.
+
+Reports include simulated and wall-clock capture rates, sample intervals,
+camera/control estimation errors, planning costs, bounces and stop causes.
+Wall-clock camera rate excludes the initial setup/bootstrap image. The sampler
+adds no simulated exposure delay, rolling shutter or motion blur. Observer
+parameters are held fixed, not retuned for the faster update rate.
+
 [Back to scripts](../README.md)

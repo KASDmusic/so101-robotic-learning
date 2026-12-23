@@ -35,3 +35,6 @@ used for test discovery.
 
 MPC trajectory, interception, tracking visualization and comparison-runner checks
 are grouped in `tests/mpc/test_trajectory.py`.
+
+`tests/perception/test_sampling.py` checks camera scheduling, control-time
+prediction without rendering, and unchanged physics under an observation hook.

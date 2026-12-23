@@ -31,6 +31,7 @@ def configure_run(parser):
     parser.add_argument("--vision-filter", choices=("raw", "kalman", "trajectory", "hybrid"), default="raw")
     parser.add_argument("--hybrid-config", type=Path, help="Optional HybridConfig JSON settings, stereo only.")
     parser.add_argument("--camera-calibration", type=Path, help="Checkerboard calibration JSON, estimated poses only.")
+    parser.add_argument("--camera-hz", type=float, help="Independent simulated camera rate, hybrid stereo only.")
     parser.add_argument("--vision-history-window", type=int, default=6)
     parser.add_argument("--vision-reset-threshold", type=float, default=.008,
                         help="Ballistic prediction residual that resets history, in meters.")
@@ -86,6 +87,9 @@ def run(args, parser):
         parser.error("Hybrid estimation currently requires two cameras")
     if args.camera_calibration is not None and (args.state_source != "vision" or len(args.vision_cameras) != 2):
         parser.error("--camera-calibration requires vision control with two cameras")
+    if args.camera_hz is not None and (not np.isfinite(args.camera_hz) or not 0 < args.camera_hz <= 500
+            or args.state_source != "vision" or args.vision_filter != "hybrid" or len(args.vision_cameras) != 2):
+        parser.error("--camera-hz requires hybrid stereo vision and a rate no faster than physics")
     if args.ball_position is not None and not np.isfinite(args.ball_position).all():
         parser.error("--ball-position must be finite.")
     if args.planning_lead is not None and (not np.isfinite(args.planning_lead) or args.planning_lead <= 0):
@@ -142,6 +146,10 @@ def run(args, parser):
         paddle_kinematics = None
         hybrid_settings = None
         initial_vision_seconds = 0.
+        camera_records = []
+        camera_clock = None
+        camera_failure = None
+        camera_attempts = 0
         if args.state_source != "mujoco":
             from so101_robotic_learning.bounce_rl.perception.monocular import (
                 ExternalBallSensor, EstimatedBallState, TrackingLostError,
@@ -169,18 +177,69 @@ def run(args, parser):
                              sensor.capture(env.data, paddle=paddle_kinematics.update(env.data)))
             initial_vision_seconds = time.perf_counter() - vision_started
 
-        def planner_state():
+        def acquire_estimate(predict=False):
             nonlocal last_estimate
-            if sensor is None:
-                return env.data
             kinematics_started = time.perf_counter()
             paddle = None if paddle_kinematics is None else paddle_kinematics.update(env.data)
             kinematics_seconds = time.perf_counter() - kinematics_started if paddle is not None else 0.
-            last_estimate = sensor.capture(env.data) if paddle is None else sensor.capture(env.data, paddle=paddle)
+            last_estimate = (sensor.predict_to(float(env.data.time), paddle) if predict else
+                             sensor.capture(env.data) if paddle is None else sensor.capture(env.data, paddle=paddle))
             if paddle is not None:
                 last_estimate = replace(last_estimate, diagnostics=dict(last_estimate.diagnostics,
                                        kinematics_seconds=kinematics_seconds,
                                        paddle={name: getattr(paddle, name).tolist() for name in vars(paddle)}))
+            return last_estimate
+
+        def estimate_record(estimate, zero_timing=False, actual_capture=True):
+            # Simulator ball truth is read only after the estimate was produced.
+            true_position = env.data.geom_xpos[env.bounce_tracker.ball].copy()
+            true_velocity = env.data.qvel[ball_dof:ball_dof + 3].copy()
+            return dict(time_s=estimate.time_s, measured=estimate.measured, age_s=estimate.age_s,
+                estimation_seconds=0. if zero_timing else estimate.estimation_seconds,
+                state_covariance=None if estimate.covariance is None else estimate.covariance.tolist(),
+                measurement_position_m=None if estimate.measurement_position is None else estimate.measurement_position.tolist(),
+                measurement_covariance=None if estimate.measurement_covariance is None else estimate.measurement_covariance.tolist(),
+                hybrid_diagnostics=estimate.diagnostics,
+                image_centers_px=getattr(sensor, "last_centers", None) if actual_capture else None,
+                trajectory_diagnostics={key: estimate.detection[key] for key in ("history_samples", "trajectory_reset", "resets")
+                    if estimate.detection is not None and key in estimate.detection},
+                estimate_position_m=estimate.position.tolist(), estimate_velocity_m_s=estimate.velocity.tolist(),
+                true_position_m=true_position.tolist(), true_velocity_m_s=true_velocity.tolist(),
+                position_error_m=float(np.linalg.norm(estimate.position - true_position)),
+                velocity_error_m_s=float(np.linalg.norm(estimate.velocity - true_velocity)),
+                capture_seconds=0. if zero_timing else estimate.capture_seconds)
+
+        def sample_camera(model, data):
+            nonlocal camera_attempts, camera_failure
+            if camera_failure is not None or not camera_clock.due(float(data.time)):
+                return
+            camera_attempts += 1
+            started_capture = time.perf_counter()
+            try:
+                estimate = acquire_estimate()
+            except TrackingLostError as error:
+                # Preserve the completed physics/control step for exact replay.
+                # Stop before issuing the next control command, never use stale state.
+                camera_failure = dict(time_s=float(data.time), reason=str(error),
+                                      capture_seconds=time.perf_counter() - started_capture)
+                return
+            camera_records.append(estimate_record(estimate))
+            if len(camera_records) % 100 == 0:
+                print(f"Camera sampling: {len(camera_records)} pairs at simulated t={data.time:.3f}s", flush=True)
+
+        if args.camera_hz is not None:
+            from so101_robotic_learning.bounce_rl.perception.sampling import CameraClock
+            camera_clock = CameraClock(args.camera_hz, float(env.model.opt.timestep), float(env.data.time))
+            camera_attempts = 1
+            camera_records.append(estimate_record(acquire_estimate()))
+            env.physics_step_callback = sample_camera
+
+        def planner_state():
+            if sensor is None:
+                return env.data
+            if camera_failure is not None:
+                raise TrackingLostError(camera_failure["reason"])
+            acquire_estimate(predict=camera_clock is not None)
             if args.state_source == "vision":
                 # The only ball inputs here come from RGB estimation.
                 position, velocity = last_estimate.position, last_estimate.velocity
@@ -227,26 +286,8 @@ def run(args, parser):
             if last_estimate is not None:
                 # Ground truth below is DIAGNOSTIC ONLY, after the estimated
                 # planner state has been built. It never updates the tracker.
-                true_position = env.data.geom_xpos[env.bounce_tracker.ball].copy()
-                true_velocity = env.data.qvel[ball_dof:ball_dof + 3].copy()
-                perception_records.append(dict(
-                    time_s=last_estimate.time_s, measured=last_estimate.measured,
-                    age_s=last_estimate.age_s,
-                    estimation_seconds=last_estimate.estimation_seconds if step else 0.,
-                    state_covariance=None if last_estimate.covariance is None else last_estimate.covariance.tolist(),
-                    measurement_position_m=None if last_estimate.measurement_position is None else last_estimate.measurement_position.tolist(),
-                    measurement_covariance=None if last_estimate.measurement_covariance is None else last_estimate.measurement_covariance.tolist(),
-                    hybrid_diagnostics=last_estimate.diagnostics,
-                    image_centers_px=getattr(sensor, "last_centers", None),
-                    trajectory_diagnostics={key: last_estimate.detection[key]
-                        for key in ("history_samples", "trajectory_reset", "resets")
-                        if last_estimate.detection is not None and key in last_estimate.detection},
-                    estimate_position_m=last_estimate.position.tolist(),
-                    estimate_velocity_m_s=last_estimate.velocity.tolist(),
-                    true_position_m=true_position.tolist(), true_velocity_m_s=true_velocity.tolist(),
-                    position_error_m=float(np.linalg.norm(last_estimate.position - true_position)),
-                    velocity_error_m_s=float(np.linalg.norm(last_estimate.velocity - true_velocity)),
-                    capture_seconds=last_estimate.capture_seconds if step else 0.))
+                actual_capture = camera_clock is None or sensor.last_image_time == last_estimate.time_s
+                perception_records.append(estimate_record(last_estimate, zero_timing=step == 0, actual_capture=actual_capture))
             action, plan = (controller.action(planning_data, covariance=last_estimate.covariance)
                             if config.uses_covariance else controller.action(planning_data))
             _, reward, terminated, truncated, info = env.step(action)
@@ -269,7 +310,9 @@ def run(args, parser):
                       f"exhausted={plan.get('buffer_exhausted', False)} "
                       f"bounces={info['task_metrics']['valid_bounces']}", flush=True)
             record["execution_seconds"] = time.perf_counter() - loop_started
-            if terminated or truncated:
+            if terminated or truncated or camera_failure is not None:
+                if camera_failure is not None and not terminated:
+                    stop_reason = "vision_tracking_lost"
                 break
             if not args.sync:
                 # Keep wall and simulation time aligned while the process plans.
@@ -286,6 +329,9 @@ def run(args, parser):
                   "camera_calibration": None if args.camera_calibration is None else str(args.camera_calibration.resolve()),
                   "camera_geometry_source": getattr(sensor, "geometry_source", None),
                   "camera_geometry": getattr(sensor, "geometry", None),
+                  "camera_hz_requested": args.camera_hz,
+                  "camera_records": camera_records, "camera_capture_attempts": camera_attempts,
+                  "camera_failure": camera_failure,
                   "ball_radius_m": float(env.model.geom_size[env.bounce_tracker.ball, 0]),
                   "vision_resolution": [args.vision_width, args.vision_height] if sensor else None,
                   "vision_cameras": args.vision_cameras if sensor else None,
@@ -326,7 +372,8 @@ def run(args, parser):
             args.gif.parent.mkdir(parents=True, exist_ok=True)
             images[0].save(args.gif, save_all=True, append_images=images[1:], loop=0,
                            duration=120, disposal=2)
-        print(json.dumps({key: value for key, value in report.items() if key != "steps"}, indent=2))
+        print(json.dumps({key: value for key, value in report.items()
+                          if key not in ("steps", "camera_records", "perception_records")}, indent=2))
     finally:
         if controller is not None:
             controller.close()

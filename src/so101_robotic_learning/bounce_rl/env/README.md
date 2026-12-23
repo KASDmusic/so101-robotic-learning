@@ -35,4 +35,14 @@ and explicitly requested video camera remain available independently.
 
 See [rewards/](../rewards/README.md) for the objective and [rl/](../rl/README.md#gravity-curriculum) for the curriculum.
 
+## Physics-step observers
+
+`physics_step_callback(model, data)` is an optional observation callback after
+each synchronized, nonterminal physics substep. It defaults to `None`. The
+callback must not modify simulation state or model parameters. MPC uses it for
+camera sampling between control ticks, without changing physics timestep,
+action holding or reward accumulation. Callback exceptions propagate normally.
+The MPC camera sampler handles tracking loss itself and stops at the next
+control boundary. A reset also requires resetting any callback-owned clock.
+
 [Back to Bounce RL](../README.md)

@@ -132,4 +132,14 @@ still consumes the estimated mean with its existing cost. Covariance affects
 observer updates and is logged, without adding stochastic constraints to the MPC.
 Confidence estimates require validation and calibration on real sensors.
 
+## Camera and control clocks
+
+The MPC runner's optional `--camera-hz` flag samples hybrid stereo observations
+at physics substeps, independently of the selected control rate. `CameraClock` schedules the
+first available physics state on or after each frame deadline. At 500 Hz physics,
+120 Hz images have 8/10 ms intervals rather than perfectly uniform 8.333 ms gaps.
+`StereoBallSensor.predict_to` propagates the observer to an intervening control
+tick without rendering. Image and control timestamps are logged separately.
+See the [camera-rate benchmark](../../../../scripts/bounce_rl/mpc/README.md#independent-camera-rate-25-hz-versus-120-hz).
+
 [Back to Bounce RL](../README.md)

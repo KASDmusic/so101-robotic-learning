@@ -475,6 +475,13 @@ def calibration_compare(args, parser):
                                args.seed, args.hybrid_config)
 
 
+def camera_rate_compare(args, parser):
+    import sys
+    sys.path.insert(0, str(ROOT / "src"))
+    from so101_robotic_learning.bounce_rl.mpc.evaluation import compare_camera_rates
+    compare_camera_rates(args.config, args.camera_calibration, args.output, args.seconds,
+                         args.seed, args.hybrid_config)
+
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
@@ -536,6 +543,14 @@ def main(argv=None):
     command.add_argument("--seed", type=int, default=84)
     command.add_argument("--hybrid-config", type=Path)
     command.set_defaults(handler=calibration_compare, command_parser=command)
+    command = commands.add_parser("camera-rate-compare", help="Compare 25/120 Hz stereo sampling at the configuration's native MPC control rate.")
+    command.add_argument("--config", type=Path, required=True)
+    command.add_argument("--camera-calibration", type=Path, required=True)
+    command.add_argument("--output", type=Path, required=True)
+    command.add_argument("--seconds", type=float, default=10.)
+    command.add_argument("--seed", type=int, default=84)
+    command.add_argument("--hybrid-config", type=Path)
+    command.set_defaults(handler=camera_rate_compare, command_parser=command)
     args = parser.parse_args(argv)
     args.handler(args, args.command_parser)
 

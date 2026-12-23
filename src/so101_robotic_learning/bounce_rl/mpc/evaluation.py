@@ -29,6 +29,7 @@ def snapshot_sources(output):
              *Path(__file__).parent.glob("*.py"),
              *(Path(__file__).parent.parent / "perception").glob("*.py"),
              *(Path(__file__).parent.parent / "calibration").glob("*.py"),
+             Path(__file__).parent.parent / "env/bounce_env.py",
              ROOT / "assets/mjcf/so101_new_calib copy.xml"]
     hashes = {}
     for path in paths:
@@ -42,7 +43,8 @@ def snapshot_sources(output):
 
 def run_episode(settings, directory, seconds, seed, source="vision", method="raw",
                 cameras=STEREO_CAMERAS, width=1920, height=1080, synchronous=False,
-                history_window=6, reset_threshold=.008, reuse=False, timeout=None, hybrid_config=None, camera_calibration=None):
+                history_window=6, reset_threshold=.008, reuse=False, timeout=None, hybrid_config=None, camera_calibration=None,
+                camera_hz=None):
     if seconds <= 0 or not np.isfinite(seconds) or abs(seconds / .04 - round(seconds / .04)) > 1e-6:
         raise ValueError("seconds must be a positive multiple of 40 ms")
     if seed < 0 or width < 1 or height < 1 or len(cameras) not in (1, 2) or len(set(cameras)) != len(cameras):
@@ -65,11 +67,13 @@ def run_episode(settings, directory, seconds, seed, source="vision", method="raw
         command.extend(("--hybrid-config", str(path)))
     if camera_calibration is not None:
         command.extend(("--camera-calibration", str(Path(camera_calibration).resolve())))
+    if camera_hz is not None:
+        command.extend(("--camera-hz", str(camera_hz)))
     started = perf_counter()
     if not reuse or not report_path.exists():
         with (directory / "stdout.log").open("w", encoding="utf-8") as log:
             subprocess.run(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
-                           check=True, timeout=timeout or max(180, seconds * 60))
+                           check=True, timeout=timeout or max(180, seconds * (max(60, camera_hz * 1.5) if camera_hz else 60)))
     report = json.loads(report_path.read_text(encoding="utf-8"))
     return report, episode_metrics(report, seconds, report_path, perf_counter() - started)
 
@@ -85,7 +89,10 @@ def episode_metrics(report, seconds, report_path, elapsed=0.):
     def average(key):
         return float(np.mean([p[key] for p in plans])) if plans else None
     planner, worker = ms(planning, "planning_seconds"), ms(plans, "job_seconds")
-    capture = statistics([r["capture_seconds"] * 1000 for r in observations if r["capture_seconds"] > 0])
+    camera_records = report.get("camera_records") or []
+    capture_rows = camera_records[1:] if camera_records else observations
+    capture = statistics([r["capture_seconds"] * 1000 for r in capture_rows if r["capture_seconds"] > 0])
+    camera_intervals = np.diff([r["time_s"] for r in camera_records])
     measured = [r for r in observations if r["measured"]]
     selected = [p["robust_failure_fraction"] for p in plans if "robust_failure_fraction" in p]
     observer = [r for r in observations if r.get("estimation_seconds", 0) > 0]
@@ -95,6 +102,15 @@ def episode_metrics(report, seconds, report_path, elapsed=0.):
                 stop_reason=report["stop_reason"] or metrics["termination_reason"],
                 state_source=report["state_source"], filtering=report["vision_filter"],
                 camera_geometry_source=report.get("camera_geometry_source"),
+                camera_hz_requested=report.get("camera_hz_requested"), camera_frames=len(camera_records),
+                camera_hz_simulated=float(1 / np.mean(camera_intervals)) if len(camera_intervals) else None,
+                camera_interval_ms=statistics(camera_intervals * 1000),
+                camera_hz_wall=(report.get("camera_capture_attempts", 1) - 1) / report["wall_time_s"] if camera_records else None,
+                camera_failure=report.get("camera_failure"),
+                camera_position_error_mm=statistics([r["position_error_m"] * 1000 for r in camera_records]),
+                camera_velocity_error_m_s=statistics([r["velocity_error_m_s"] for r in camera_records]),
+                control_position_error_mm=statistics([r["position_error_m"] * 1000 for r in observations]),
+                control_velocity_error_m_s=statistics([r["velocity_error_m_s"] for r in observations]),
                 planning=named_ms(planner), job=named_ms(worker), worker_ms=worker, planning_ms=planner,
                 position_error_mm=statistics([r["position_error_m"] * 1000 for r in measured]),
                 velocity_error_m_s=statistics([r["velocity_error_m_s"] for r in measured]), capture_ms=capture,
@@ -147,6 +163,7 @@ def compare_cases(base, cases, output, seconds, seed, **options):
                    resolution=[options.get("width", 1920), options.get("height", 1080)],
                    cameras=list(options.get("cameras", STEREO_CAMERAS)),
                    mode="synchronous" if options.get("synchronous") else "asynchronous",
+                   camera_rates_hz={name: case["camera_hz"] for name, case in cases.items() if case.get("camera_hz") is not None},
                    episodes_per_case=1, variants={name: case["config"] for name, case in cases.items()},
                    platform=platform.platform(), mujoco=mujoco.__version__, results={},
                    source_sha256=snapshot_sources(output),
@@ -160,7 +177,8 @@ def compare_cases(base, cases, output, seconds, seed, **options):
         case = cases[name]
         _, result = run_episode(case["config"], output / name, seconds, seed,
                                 source=case.get("source", "vision"), method=case.get("method", "raw"),
-                                hybrid_config=case.get("hybrid_config"), camera_calibration=case.get("camera_calibration"), **options)
+                                hybrid_config=case.get("hybrid_config"), camera_calibration=case.get("camera_calibration"),
+                                camera_hz=case.get("camera_hz"), **options)
         payload["results"][name] = result
         (output / "comparison.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
         metrics = result["task_metrics"]
@@ -242,3 +260,18 @@ def compare_camera_calibration(config_path, calibration_path, output, seconds=10
     result["common_observations"] = str(common)
     (directory / "comparison.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     return result
+
+
+def compare_camera_rates(config_path, calibration_path, output, seconds=10., seed=84, hybrid_config_path=None):
+    from ..perception.hybrid import HybridConfig
+    base = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    values = {} if hybrid_config_path is None else json.loads(Path(hybrid_config_path).read_text(encoding="utf-8"))
+    directory = Path(output).resolve()
+    if (directory / "comparison.json").exists():
+        raise ValueError("Use a new output directory to preserve previous comparisons")
+    directory.mkdir(parents=True, exist_ok=True)
+    saved = directory / "checkerboard_calibration.json"
+    saved.write_bytes(Path(calibration_path).read_bytes())
+    cases = {f"camera_{rate}hz": dict(config=base, method="hybrid", camera_calibration=saved,
+              hybrid_config=asdict(HybridConfig(**values)), camera_hz=rate) for rate in (25, 120)}
+    return compare_cases(base, cases, directory, seconds, seed)

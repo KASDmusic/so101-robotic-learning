@@ -325,6 +325,11 @@ class EvaluationTests(unittest.TestCase):
             commands = [c.args[0] for c in run.call_args_list[-2:]]
             self.assertEqual(sum("--camera-calibration" in c for c in commands), 1)
             self.assertEqual(common.call_count, 1)
+            rate_cases = evaluation.compare_camera_rates(config, cameras, root / "camera_rates", .08)
+            self.assertEqual(run.call_count, 16)
+            commands = [c.args[0] for c in run.call_args_list[-2:]]
+            self.assertEqual({float(c[c.index("--camera-hz") + 1]) for c in commands}, {25., 120.})
+            self.assertEqual(rate_cases["variants"]["camera_25hz"], rate_cases["variants"]["camera_120hz"])
             with self.assertRaises(ValueError):
                 evaluation.compare_trajectory(config, root / "trajectory", .08)
 

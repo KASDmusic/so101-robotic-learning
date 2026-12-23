@@ -14,7 +14,7 @@ The controller simulates candidate movement sequences and selects the one that b
 <img src="img/mpc.gif" width="640" alt="SO101 juggling with MPC control, seen from the external camera">
 </div>
 
-#### 2) Camera-based MPC with synchronized ball tracking and prediction-error curves from two cameras.
+#### 2) Camera-based MPC with synchronized ball tracking and camera calibration to dynamically know the camera's relative positions.
 
 <div align="center">
 <img src="img/mpc_tracking.gif" width="960" alt="Two synchronized camera views with ball detection contours, predicted positions and dynamic prediction-error curves">

@@ -425,4 +425,25 @@ This timing excludes rendering, estimation, startup and IPC. The covariance
 forecast and candidate cost are included. One closed-loop episode does not
 establish a reliability improvement, and the first tested settings regressed.
 
+## Checkerboard versus exact camera geometry
+
+```bash
+python scripts/bounce_rl/mpc/analyze_mpc.py calibration-compare --config path/to/config.json --camera-calibration reports/camera_calibration/calibration.json --output runs/camera_calibration_mpc/new_comparison --seconds 10 --seed 84
+```
+
+Both variants estimate ball position and velocity from RGB. Only the camera
+geometry changes: MuJoCo extrinsics versus poses estimated from the checkerboard.
+The same hybrid observer and MPC cost are retained, including any optional
+impact margin in the supplied configuration. `--hybrid-config` sets observer
+parameters for both variants. Each variant runs once, sequentially.
+
+The output also contains `common_observations.json`, which reconstructs the ball
+from identical saved pixels and encoder feedback with both camera geometries.
+This isolates calibration error from the different closed-loop trajectories.
+See [calibration assumptions and conventions](../../../src/so101_robotic_learning/bounce_rl/calibration/README.md).
+
+For a single vision run, add `--camera-calibration path/to/calibration.json` to
+`run_mpc.py run`, together with `--state-source vision` and two `--vision-cameras`.
+Without this flag, the existing exact-camera geometry is retained.
+
 [Back to scripts](../README.md)

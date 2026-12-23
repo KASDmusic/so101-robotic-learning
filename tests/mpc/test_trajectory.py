@@ -315,6 +315,16 @@ class EvaluationTests(unittest.TestCase):
             self.assertIsNone(covariance["variants"]["nominal"]["mpc"]["impact_risk"])
             self.assertEqual(covariance["variants"]["covariance"]["mpc"]["impact_risk"]["sigma_scale"], 2.5)
             self.assertTrue(all(row["filtering"] == "hybrid" for row in covariance["results"].values()))
+            cameras = root / "cameras.json"
+            cameras.write_text("{}", encoding="utf-8")
+            with patch("so101_robotic_learning.bounce_rl.mpc.benchmark.benchmark_camera_calibration") as common:
+                camera_cases = evaluation.compare_camera_calibration(config, cameras, root / "camera_calibration", .08)
+            self.assertEqual(run.call_count, 14)
+            self.assertEqual(camera_cases["variants"]["mujoco_geometry"], camera_cases["variants"]["checkerboard_geometry"])
+            self.assertTrue(all(r["filtering"] == "hybrid" for r in camera_cases["results"].values()))
+            commands = [c.args[0] for c in run.call_args_list[-2:]]
+            self.assertEqual(sum("--camera-calibration" in c for c in commands), 1)
+            self.assertEqual(common.call_count, 1)
             with self.assertRaises(ValueError):
                 evaluation.compare_trajectory(config, root / "trajectory", .08)
 

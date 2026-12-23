@@ -65,8 +65,13 @@ class MPCCliTests(unittest.TestCase):
             self.assertTrue(compare.call_args.args[0].timing_only)
         with patch.object(runner, "run") as run:
             runner.main(["run", "--vision-filter", "hybrid", "--vision-cameras", "overview_cam", "overview_cam_2",
-                         "--hybrid-config", "hybrid.json"])
+                         "--hybrid-config", "hybrid.json", "--camera-calibration", "cameras.json"])
             self.assertEqual(run.call_args.args[0].hybrid_config, Path("hybrid.json"))
+            self.assertEqual(run.call_args.args[0].camera_calibration, Path("cameras.json"))
+        with patch.object(analyzer, "calibration_compare") as compare:
+            analyzer.main(["calibration-compare", "--config", "config.json", "--output", "study",
+                           "--camera-calibration", "cameras.json"])
+            self.assertEqual(compare.call_args.args[0].camera_calibration, Path("cameras.json"))
         with patch.object(analyzer, "hybrid_compare") as compare:
             analyzer.main(["hybrid-compare", "--config", "config.json", "--output", "study"])
             self.assertEqual(compare.call_args.args[0].seconds, 10.)

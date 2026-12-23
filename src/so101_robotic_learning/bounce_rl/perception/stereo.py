@@ -8,34 +8,48 @@ import numpy as np
 from .monocular import BallEstimate, BallisticFilter, MonocularBallTracker, TrackingLostError
 from .trajectory import BallisticHistory
 from .hybrid import HybridBallFilter, HybridConfig
+from ..calibration.camera import CameraIntrinsics, load_camera_calibration
 
 
 class StereoCalibration:
-    def __init__(self, origins, rotations, fovys, width, height):
+    def __init__(self, origins, rotations, fovys, width, height, intrinsics=None):
         self.projections = []
-        for origin, rotation, fovy in zip(origins, rotations, fovys):
-            focal = height / (2 * np.tan(np.deg2rad(fovy) / 2))
-            intrinsic = np.array([[focal, 0, (width - 1) / 2],
-                                  [0, focal, (height - 1) / 2], [0, 0, 1]])
+        self.optics, self.extrinsics = [], []
+        for i, (origin, rotation) in enumerate(zip(origins, rotations)):
+            optics = CameraIntrinsics.from_fovy(width, height, fovys[i]) if intrinsics is None else intrinsics[i]
+            if (optics.width, optics.height) != (width, height):
+                raise ValueError("Camera intrinsic resolution does not match triangulation")
+            self.optics.append(optics)
             # MuJoCo: right/up/back. OpenCV: right/down/forward.
             world_to_camera = np.diag([1., -1., -1.]) @ rotation.T
-            self.projections.append(intrinsic @ np.c_[world_to_camera, -world_to_camera @ origin])
+            translation = -world_to_camera @ origin
+            self.extrinsics.append((world_to_camera, translation))
+            self.projections.append(optics.matrix @ np.c_[world_to_camera, translation])
         if len(self.projections) != 2 or np.linalg.norm(np.asarray(origins[0]) - origins[1]) < 1e-6:
             raise ValueError("Two distinct calibrated camera origins are required")
 
     def triangulate(self, centers):
         centers = np.asarray(centers, dtype=float)
+        corrected = np.array([cv2.undistortPoints(c.reshape(1, 1, 2), o.matrix, o.distortion,
+                                    P=o.matrix).reshape(2) if np.any(o.distortion) else c
+                              for c, o in zip(centers, self.optics)])
         homogeneous = cv2.triangulatePoints(self.projections[0], self.projections[1],
-                                            centers[0].reshape(2, 1), centers[1].reshape(2, 1))[:, 0]
+                                            corrected[0].reshape(2, 1), corrected[1].reshape(2, 1))[:, 0]
         if not np.isfinite(homogeneous).all() or abs(homogeneous[3]) < 1e-12:
             raise ValueError("Degenerate stereo observation")
         point = homogeneous[:3] / homogeneous[3]
         reprojection_error = 0.
-        for projection, center in zip(self.projections, centers):
+        for i, (projection, center) in enumerate(zip(self.projections, centers)):
             image = projection @ np.r_[point, 1.]
             if image[2] <= 0:
                 raise ValueError("Triangulated point is behind a camera")
-            reprojection_error = max(reprojection_error, float(np.linalg.norm(image[:2] / image[2] - center)))
+            pixel = image[:2] / image[2]
+            optics = self.optics[i]
+            if np.any(optics.distortion):
+                R, t = self.extrinsics[i]
+                pixel = cv2.projectPoints(point.reshape(1, 3), cv2.Rodrigues(R)[0], t,
+                                          optics.matrix, optics.distortion)[0].reshape(2)
+            reprojection_error = max(reprojection_error, float(np.linalg.norm(pixel - center)))
         return point, reprojection_error
 
     def covariance(self, centers, pixel_sigma=.5):
@@ -54,7 +68,7 @@ class StereoBallSensor:
     """Two ideal synchronized RGB cameras; no true ball state enters estimation."""
     def __init__(self, model, initial_data, camera_names=("overview_cam", "overview_cam_2"),
                  width=1920, height=1080, method="raw", max_prediction_age=.12,
-                 history_window=6, reset_threshold=.008, hybrid_config=None):
+                 history_window=6, reset_threshold=.008, hybrid_config=None, camera_calibration=None):
         if method not in ("raw", "kalman", "trajectory", "hybrid") or len(camera_names) != 2:
             raise ValueError("Choose two cameras and raw, kalman, trajectory or hybrid estimation")
         if not np.isfinite(max_prediction_age) or max_prediction_age < 0:
@@ -66,7 +80,10 @@ class StereoBallSensor:
         self.history = BallisticHistory(self.gravity, history_window, reset_threshold)
         self.filter = BallisticFilter(self.gravity)
         self.renderers, self.trackers = [], []
-        origins, rotations, fovys = [], [], []
+        origins, rotations, fovys, optics = [], [], [], []
+        external = None if camera_calibration is None else load_camera_calibration(camera_calibration, self.camera_names, width, height)
+        self.geometry_source = "mujoco" if external is None else "checkerboard"
+        self.geometry = {}
         model.vis.global_.offwidth = max(width, model.vis.global_.offwidth)
         model.vis.global_.offheight = max(height, model.vis.global_.offheight)
         ball = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "ball")
@@ -80,19 +97,27 @@ class StereoBallSensor:
                 camera = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, name)
                 if camera < 0 or model.cam_bodyid[camera] != 0:
                     raise ValueError("Stereo cameras must be fixed in the world")
-                origin = initial_data.cam_xpos[camera].copy()
-                rotation = initial_data.cam_xmat[camera].reshape(3, 3).copy()
+                if external is None:
+                    origin = initial_data.cam_xpos[camera].copy()
+                    rotation = initial_data.cam_xmat[camera].reshape(3, 3).copy()
+                    intrinsic = CameraIntrinsics.from_fovy(width, height, float(model.cam_fovy[camera]))
+                else:
+                    origin, rotation, intrinsic = external[name]
+                fovy = float(np.rad2deg(2 * np.arctan(height / (2 * intrinsic.matrix[1, 1]))))
                 origins.append(origin)
                 rotations.append(rotation)
-                fovys.append(float(model.cam_fovy[camera]))
+                fovys.append(fovy)
+                optics.append(intrinsic)
+                self.geometry[name] = dict(position_m=origin.tolist(), camera_to_world_mujoco=rotation.tolist(),
+                    matrix=intrinsic.matrix.tolist(), distortion=intrinsic.distortion.tolist(), width=width, height=height)
                 renderer = mujoco.Renderer(model, height=height, width=width)
                 self.renderers.append(renderer)
                 model.geom_rgba[ball, 3] = 0
                 renderer.update_scene(initial_data, camera=name)
                 background = renderer.render().copy()
                 model.geom_rgba[ball, 3] = alpha
-                self.trackers.append(MonocularBallTracker(background, model.cam_fovy[camera], origin, rotation))
-            self.calibration = StereoCalibration(origins, rotations, fovys, width, height)
+                self.trackers.append(MonocularBallTracker(background, fovy, origin, rotation))
+            self.calibration = StereoCalibration(origins, rotations, fovys, width, height, optics)
         except Exception:
             self.close()
             raise
@@ -103,6 +128,7 @@ class StereoBallSensor:
         self.last_measurement_time = None
         self.cached = None
         self.last_rgbs = []
+        self.last_centers = None
 
     def capture(self, camera_scene, paddle=None):
         timestamp = float(camera_scene.time)
@@ -119,6 +145,7 @@ class StereoBallSensor:
             self.last_rgbs.append(rgb)
             detections.append(tracker.detect(rgb, timestamp))
         detection = None
+        self.last_centers = [d["center"].tolist() for d in detections] if all(d is not None for d in detections) else None
         if all(d is not None for d in detections):
             centers = [d["center"] for d in detections]
             try:

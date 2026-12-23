@@ -1,0 +1,1 @@
+"""Checkerboard camera calibration tests."""

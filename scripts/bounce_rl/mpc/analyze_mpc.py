@@ -467,6 +467,15 @@ def covariance_compare(args, parser):
                              args.samples, args.repeats, args.risk_config)
 
 
+def calibration_compare(args, parser):
+    import sys
+    sys.path.insert(0, str(ROOT / "src"))
+    from so101_robotic_learning.bounce_rl.mpc.evaluation import compare_camera_calibration
+    compare_camera_calibration(args.config, args.camera_calibration, args.output, args.seconds,
+                               args.seed, args.hybrid_config)
+
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -519,6 +528,14 @@ def main(argv=None):
     command.add_argument("--samples", type=int, default=12)
     command.add_argument("--repeats", type=int, default=3)
     command.set_defaults(handler=covariance_compare, command_parser=command)
+    command = commands.add_parser("calibration-compare", help="Compare exact and checkerboard camera extrinsics in vision MPC.")
+    command.add_argument("--config", type=Path, required=True)
+    command.add_argument("--camera-calibration", type=Path, required=True)
+    command.add_argument("--output", type=Path, required=True)
+    command.add_argument("--seconds", type=float, default=10.)
+    command.add_argument("--seed", type=int, default=84)
+    command.add_argument("--hybrid-config", type=Path)
+    command.set_defaults(handler=calibration_compare, command_parser=command)
     args = parser.parse_args(argv)
     args.handler(args, args.command_parser)
 

@@ -30,6 +30,7 @@ def configure_run(parser):
                         help="Exact state, camera-matched exact-ball control, or RGB-only estimated ball state.")
     parser.add_argument("--vision-filter", choices=("raw", "kalman", "trajectory", "hybrid"), default="raw")
     parser.add_argument("--hybrid-config", type=Path, help="Optional HybridConfig JSON settings, stereo only.")
+    parser.add_argument("--camera-calibration", type=Path, help="Checkerboard calibration JSON, estimated poses only.")
     parser.add_argument("--vision-history-window", type=int, default=6)
     parser.add_argument("--vision-reset-threshold", type=float, default=.008,
                         help="Ballistic prediction residual that resets history, in meters.")
@@ -83,6 +84,8 @@ def run(args, parser):
         parser.error("Choose one or two distinct vision cameras.")
     if args.vision_filter == "hybrid" and len(args.vision_cameras) != 2:
         parser.error("Hybrid estimation currently requires two cameras")
+    if args.camera_calibration is not None and (args.state_source != "vision" or len(args.vision_cameras) != 2):
+        parser.error("--camera-calibration requires vision control with two cameras")
     if args.ball_position is not None and not np.isfinite(args.ball_position).all():
         parser.error("--ball-position must be finite.")
     if args.planning_lead is not None and (not np.isfinite(args.planning_lead) or args.planning_lead <= 0):
@@ -159,7 +162,8 @@ def run(args, parser):
                 sensor = StereoBallSensor(env.model, env.data, camera_names=args.vision_cameras,
                                           width=args.vision_width, height=args.vision_height,
                                           method=args.vision_filter, history_window=args.vision_history_window,
-                                          reset_threshold=args.vision_reset_threshold, hybrid_config=hybrid_settings)
+                                          reset_threshold=args.vision_reset_threshold, hybrid_config=hybrid_settings,
+                                          camera_calibration=args.camera_calibration)
             bridge = EstimatedBallState(env.model, ball_joint)
             last_estimate = (sensor.capture(env.data) if paddle_kinematics is None else
                              sensor.capture(env.data, paddle=paddle_kinematics.update(env.data)))
@@ -233,6 +237,7 @@ def run(args, parser):
                     measurement_position_m=None if last_estimate.measurement_position is None else last_estimate.measurement_position.tolist(),
                     measurement_covariance=None if last_estimate.measurement_covariance is None else last_estimate.measurement_covariance.tolist(),
                     hybrid_diagnostics=last_estimate.diagnostics,
+                    image_centers_px=getattr(sensor, "last_centers", None),
                     trajectory_diagnostics={key: last_estimate.detection[key]
                         for key in ("history_samples", "trajectory_reset", "resets")
                         if last_estimate.detection is not None and key in last_estimate.detection},
@@ -278,12 +283,16 @@ def run(args, parser):
                   "vision_history_window": args.vision_history_window,
                   "vision_reset_threshold_m": args.vision_reset_threshold,
                   "hybrid_config": hybrid_settings,
+                  "camera_calibration": None if args.camera_calibration is None else str(args.camera_calibration.resolve()),
+                  "camera_geometry_source": getattr(sensor, "geometry_source", None),
+                  "camera_geometry": getattr(sensor, "geometry", None),
+                  "ball_radius_m": float(env.model.geom_size[env.bounce_tracker.ball, 0]),
                   "vision_resolution": [args.vision_width, args.vision_height] if sensor else None,
                   "vision_cameras": args.vision_cameras if sensor else None,
                   "vision_setup_seconds": initial_vision_seconds, "stop_reason": stop_reason,
                   "perception_records": perception_records,
                   "state_assumptions": ("Exact simulated state" if sensor is None else
-                      "Exact robot joint feedback and camera calibration. Unknown ball spin set to zero. "
+                      "Exact robot joint feedback and selected camera geometry. Unknown ball spin set to zero. "
                       "No simulator ball warmstarts. Vision bootstrap velocity prior is zero. "
                       "Images are ideal, captured at current simulation time; no sensor latency is emulated."),
                   "observation_camera": args.observation_camera, "verbose_steps": args.verbose_steps,

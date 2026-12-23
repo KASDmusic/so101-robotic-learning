@@ -1,5 +1,8 @@
 """Stereo uses image centers and calibration, without privileged ball state."""
 from types import SimpleNamespace
+import json
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -9,6 +12,7 @@ import numpy as np
 from so101_robotic_learning.bounce_rl.perception.stereo import StereoCalibration, StereoBallSensor
 from so101_robotic_learning.bounce_rl.perception.monocular import TrackingLostError
 from so101_robotic_learning.bounce_rl.perception.hybrid import PaddleState
+from so101_robotic_learning.bounce_rl.calibration.camera import CameraIntrinsics, load_camera_calibration
 from tests import PROJECT_ROOT
 
 
@@ -38,6 +42,46 @@ class StereoTests(unittest.TestCase):
     def centers(self, point):
         values = [projection @ np.r_[point, 1.] for projection in self.calibration.projections]
         return [v[:2] / v[2] for v in values]
+
+    def test_external_calibration_controls_geometry_without_accessing_true_poses(self):
+        names = ("overview_cam", "overview_cam_2")
+        shift = np.array([.02, -.01, .005])
+        intrinsic = CameraIntrinsics.from_fovy(1280, 720, 55.)
+        report = dict(width=1280, height=720, cameras={name: dict(
+            estimated=dict(position_m=(origin + shift).tolist(), camera_to_world_mujoco=rotation.tolist()),
+            intrinsics=dict(matrix=intrinsic.matrix.tolist(), distortion=[0.] * 5),
+            mujoco_reference="Deliberately unusable reference, never an estimator input")
+            for name, origin, rotation in zip(names, self.origins, self.rotations)})
+        with tempfile.TemporaryDirectory() as temporary, patch("mujoco.Renderer", Renderer):
+            path = Path(temporary) / "calibration.json"
+            path.write_text(json.dumps(report), encoding="utf-8")
+            scene = SimpleNamespace(time=0.)  # No cam_xpos or cam_xmat available.
+            sensor = StereoBallSensor(self.model, scene, camera_calibration=path)
+            self.addCleanup(sensor.close)
+            point = np.array([.38, 0., .7])
+            for tracker, center in zip(sensor.trackers, self.centers(point)):
+                tracker.detect = lambda *_, value=center: dict(center=value)
+            estimate = sensor.capture(scene)
+            np.testing.assert_allclose(estimate.position, point + shift, atol=1e-12)
+            np.testing.assert_allclose(sensor.calibration.optics[0].matrix, self.calibration.optics[0].matrix)
+            self.assertEqual(sensor.geometry_source, "checkerboard")
+            with self.assertRaises(ValueError):
+                load_camera_calibration(path, names, 1920, 1200)
+            del report["cameras"][names[0]]["estimated"]
+            path.write_text(json.dumps(report), encoding="utf-8")
+            with self.assertRaises(KeyError):
+                load_camera_calibration(path, names, 1920, 1080)
+
+    def test_triangulation_undistorts_observations_with_provided_intrinsics(self):
+        import cv2
+        optics = [CameraIntrinsics(self.calibration.optics[0].matrix, 1920, 1080, [.1, -.02, .001, -.001, 0.])] * 2
+        calibration = StereoCalibration(self.origins, self.rotations, None, 1920, 1080, optics)
+        point = np.array([.38, .02, .6])
+        centers = [cv2.projectPoints(point.reshape(1, 3), cv2.Rodrigues(R)[0], t, o.matrix, o.distortion)[0].reshape(2)
+                   for (R, t), o in zip(calibration.extrinsics, optics)]
+        actual, error = calibration.triangulate(centers)
+        np.testing.assert_allclose(actual, point, atol=1e-8)
+        self.assertLess(error, 1e-6)
 
     def test_triangulation_recovers_known_points_and_uncertainty_is_positive(self):
         for point in ([.38, 0, .7], [.4, .05, .3], [.2, -.1, 1.]):

@@ -28,6 +28,7 @@ def snapshot_sources(output):
     paths = [ROOT / "scripts/bounce_rl/mpc/run_mpc.py", ROOT / "scripts/bounce_rl/mpc/optimize_mpc.py",
              *Path(__file__).parent.glob("*.py"),
              *(Path(__file__).parent.parent / "perception").glob("*.py"),
+             *(Path(__file__).parent.parent / "calibration").glob("*.py"),
              ROOT / "assets/mjcf/so101_new_calib copy.xml"]
     hashes = {}
     for path in paths:
@@ -41,7 +42,7 @@ def snapshot_sources(output):
 
 def run_episode(settings, directory, seconds, seed, source="vision", method="raw",
                 cameras=STEREO_CAMERAS, width=1920, height=1080, synchronous=False,
-                history_window=6, reset_threshold=.008, reuse=False, timeout=None, hybrid_config=None):
+                history_window=6, reset_threshold=.008, reuse=False, timeout=None, hybrid_config=None, camera_calibration=None):
     if seconds <= 0 or not np.isfinite(seconds) or abs(seconds / .04 - round(seconds / .04)) > 1e-6:
         raise ValueError("seconds must be a positive multiple of 40 ms")
     if seed < 0 or width < 1 or height < 1 or len(cameras) not in (1, 2) or len(set(cameras)) != len(cameras):
@@ -62,6 +63,8 @@ def run_episode(settings, directory, seconds, seed, source="vision", method="raw
         path = directory / "hybrid_config.json"
         path.write_text(json.dumps(hybrid_config, indent=2), encoding="utf-8")
         command.extend(("--hybrid-config", str(path)))
+    if camera_calibration is not None:
+        command.extend(("--camera-calibration", str(Path(camera_calibration).resolve())))
     started = perf_counter()
     if not reuse or not report_path.exists():
         with (directory / "stdout.log").open("w", encoding="utf-8") as log:
@@ -91,6 +94,7 @@ def episode_metrics(report, seconds, report_path, elapsed=0.):
                     and metrics["termination_reason"] is None and report["stop_reason"] is None,
                 stop_reason=report["stop_reason"] or metrics["termination_reason"],
                 state_source=report["state_source"], filtering=report["vision_filter"],
+                camera_geometry_source=report.get("camera_geometry_source"),
                 planning=named_ms(planner), job=named_ms(worker), worker_ms=worker, planning_ms=planner,
                 position_error_mm=statistics([r["position_error_m"] * 1000 for r in measured]),
                 velocity_error_m_s=statistics([r["velocity_error_m_s"] for r in measured]), capture_ms=capture,
@@ -156,7 +160,7 @@ def compare_cases(base, cases, output, seconds, seed, **options):
         case = cases[name]
         _, result = run_episode(case["config"], output / name, seconds, seed,
                                 source=case.get("source", "vision"), method=case.get("method", "raw"),
-                                hybrid_config=case.get("hybrid_config"), **options)
+                                hybrid_config=case.get("hybrid_config"), camera_calibration=case.get("camera_calibration"), **options)
         payload["results"][name] = result
         (output / "comparison.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
         metrics = result["task_metrics"]
@@ -215,3 +219,26 @@ def compare_covariance(config_path, output, seconds=10., seed=84, risk_config_pa
     cases = {name: dict(config=settings, method="hybrid", hybrid_config=asdict(HybridConfig(**observer)))
              for name, settings in (("nominal", base), ("covariance", protected))}
     return compare_cases(base, cases, output, seconds, seed)
+
+
+def compare_camera_calibration(config_path, calibration_path, output, seconds=10., seed=84, hybrid_config_path=None):
+    from ..perception.hybrid import HybridConfig
+    base = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    observer = {} if hybrid_config_path is None else json.loads(Path(hybrid_config_path).read_text(encoding="utf-8"))
+    directory = Path(output).resolve()
+    if (directory / "comparison.json").exists():
+        raise ValueError("Use a new output directory to preserve previous comparisons")
+    directory.mkdir(parents=True, exist_ok=True)
+    saved = directory / "checkerboard_calibration.json"
+    saved.write_bytes(Path(calibration_path).read_bytes())
+    cases = {name: dict(config=base, method="hybrid", hybrid_config=asdict(HybridConfig(**observer)),
+                       camera_calibration=path)
+             for name, path in (("mujoco_geometry", None), ("checkerboard_geometry", saved))}
+    result = compare_cases(base, cases, directory, seconds, seed)
+    from .benchmark import benchmark_camera_calibration
+    common = directory / "common_observations.json"
+    benchmark_camera_calibration(result["results"]["mujoco_geometry"]["report"], saved, common)
+    result["camera_calibration"] = str(saved)
+    result["common_observations"] = str(common)
+    (directory / "comparison.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    return result

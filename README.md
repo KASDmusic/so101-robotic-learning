@@ -59,6 +59,7 @@ python scripts/bounce_rl/mpc/run_mpc.py run
 | Learning objective | [Rewards and penalties](src/so101_robotic_learning/bounce_rl/rewards/README.md) |
 | PPO/SAC, resumption, curriculum and hyperparameters | [Training](src/so101_robotic_learning/bounce_rl/rl/README.md) |
 | Predictive controller | [MPC](src/so101_robotic_learning/bounce_rl/mpc/README.md) |
+| Camera pose calibration | [Calibration](src/so101_robotic_learning/bounce_rl/calibration/README.md) |
 | Execution and performance measurements | [Scripts and benchmarking](scripts/bounce_rl/README.md) |
 | Interactive configuration and PCA | [Notebooks](notebooks/bounce_rl/README.md) |
 | Validation | [Tests](tests/README.md) |

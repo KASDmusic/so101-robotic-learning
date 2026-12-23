@@ -9,6 +9,7 @@ tests/
   rl/          Training, evaluation, checkpoints, TensorBoard and search
   mpc/         Planning, asynchronous buffers and MPC search tools
   perception/  Image-based ball state and checks against privileged-state leakage
+  calibration/ Checkerboard detection, camera extrinsics and frame conventions
   rendering/   Cameras and rendering performance
   notebooks/   Notebook execution
   support/     Mock environments and shared helpers

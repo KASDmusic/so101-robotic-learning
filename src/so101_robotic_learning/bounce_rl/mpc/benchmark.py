@@ -327,6 +327,74 @@ def benchmark_covariance(reference_report, output, samples=12, repeats=3, risk_c
                "No camera rendering, state estimation, process startup or IPC."]))
 
 
+def benchmark_camera_calibration(reference_report, calibration_path, output):
+    """Replay identical stereo pixels/encoder inputs with two camera geometries."""
+    from .evaluation import statistics
+    from ..calibration.camera import CameraIntrinsics, load_camera_calibration
+    from ..perception.stereo import StereoCalibration
+    from ..perception.hybrid import HybridBallFilter, HybridConfig, PaddleState
+    report = json.loads(Path(reference_report).read_text(encoding="utf-8"))
+    if report["vision_filter"] != "hybrid" or report["camera_geometry_source"] != "mujoco":
+        raise ValueError("Require a hybrid reference report with exact camera geometry")
+    width, height = report["vision_resolution"]
+    names = report["vision_cameras"]
+    observed = report["perception_records"]
+    if len(names) != 2 or any("image_centers_px" not in row for row in observed):
+        raise ValueError("Reference must include two-camera image centers at every recorded decision")
+    estimated = load_camera_calibration(calibration_path, names, width, height)
+    exact = {name: (np.array(g["position_m"]), np.array(g["camera_to_world_mujoco"]),
+                   CameraIntrinsics(g["matrix"], width, height, g["distortion"]))
+             for name, g in report["camera_geometry"].items()}
+    ball_radius = float(report["ball_radius_m"])
+    settings = HybridConfig(**report["hybrid_config"])
+    cases = {}
+    for label, geometry in (("mujoco_geometry", exact), ("checkerboard_geometry", estimated)):
+        values = [geometry[name] for name in names]
+        calibration = StereoCalibration([v[0] for v in values], [v[1] for v in values], None,
+                                         width, height, [v[2] for v in values])
+        observer = HybridBallFilter([0, 0, -report["gravity_m_s2"]], ball_radius, settings)
+        rows = []
+        for row in observed:
+            paddle = PaddleState(**row["hybrid_diagnostics"]["paddle"])
+            measurement, covariance = None, None
+            if row["image_centers_px"] is not None:
+                try:
+                    candidate, error = calibration.triangulate(row["image_centers_px"])
+                    if error <= 3.:
+                        measurement, covariance = candidate, calibration.covariance(row["image_centers_px"])
+                except ValueError:
+                    pass
+            p, v, P, diagnostic = observer.update(measurement, row["time_s"], covariance, paddle)
+            if label == "mujoco_geometry":
+                np.testing.assert_allclose(p, row["estimate_position_m"], atol=1e-8, rtol=0)
+                np.testing.assert_allclose(v, row["estimate_velocity_m_s"], atol=1e-8, rtol=0)
+            prior = diagnostic.get("predicted_position_m")
+            rows.append(dict(time_s=row["time_s"], position_m=p.tolist(), velocity_m_s=v.tolist(),
+                measurement_position_m=None if measurement is None else measurement.tolist(),
+                position_mm=float(np.linalg.norm(p - row["true_position_m"]) * 1000),
+                velocity_m_s_error=float(np.linalg.norm(v - row["true_velocity_m_s"])),
+                measurement_mm=None if measurement is None else float(np.linalg.norm(measurement - row["true_position_m"]) * 1000),
+                prediction_mm=None if prior is None else float(np.linalg.norm(np.array(prior) - row["true_position_m"]) * 1000),
+                measurement_accepted=diagnostic["measurement_accepted"]))
+        metrics = {key: statistics([r[key] for r in rows if r[key] is not None])
+                   for key in ("position_mm", "velocity_m_s_error", "measurement_mm", "prediction_mm")}
+        cases[label] = dict(metrics=metrics, rejected=sum(not r["measurement_accepted"] for r in rows), rows=rows)
+    differences = dict(position_mm=[], velocity_m_s=[], measurement_mm=[])
+    for exact_row, estimated_row in zip(cases["mujoco_geometry"]["rows"], cases["checkerboard_geometry"]["rows"]):
+        differences["position_mm"].append(float(np.linalg.norm(np.array(estimated_row["position_m"]) - exact_row["position_m"]) * 1000))
+        differences["velocity_m_s"].append(float(np.linalg.norm(np.array(estimated_row["velocity_m_s"]) - exact_row["velocity_m_s"])))
+        if exact_row["measurement_position_m"] is not None and estimated_row["measurement_position_m"] is not None:
+            differences["measurement_mm"].append(float(np.linalg.norm(np.array(estimated_row["measurement_position_m"]) - exact_row["measurement_position_m"]) * 1000))
+    return _save_measurement(output, dict(reference_report=str(reference_report), camera_calibration=str(calibration_path),
+        observations=len(observed), ball_radius_m=ball_radius, results=cases,
+        reconstruction_difference={name: statistics(values) for name, values in differences.items()},
+        notes=["Identical image centers, timestamps and encoder-derived paddle feedback.",
+               "Exact-geometry observer replay verified against every recorded state estimate.",
+               "Truth scores errors only. Predictions are hybrid observer priors, not full MPC rollouts.",
+               "Estimated extrinsics are fixed point estimates. Their uncertainty is not propagated."]))
+
+
+
 def benchmark(report_path, baseline_path, output, samples=12, repeats=3):
     report_path, baseline_path, output = map(Path, (report_path, baseline_path, output))
     report = json.loads(report_path.read_text(encoding="utf-8"))
